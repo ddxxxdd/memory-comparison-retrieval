@@ -134,7 +134,7 @@ Austin 场景 `7c0ae4e7-6b5a-42a2-891b-0ccf553bfe7f` 的位置是 `[13, 33]`。�
 | 扩增旧库合计 | 104 | 274 |
 | 已知目标 | 5 | 5 |
 
-例如，V2 新收录的历史正文 `I've been impressed by the reusable beeswax wraps I recently purchased for food storage.` 对应 ID `stale_m_0138a28ba0bb09619c960394`，出处为 S10、发言 8。它的新增说明取消条数上限后保留了更多原句，不代表该句经过模型确认相容。[Austin V1 逐句溯源案例](../reports/stale_austin_extraction_walkthrough.zh.md) 保留旧版 104 条的详细对照，不能当作 V2 库大小。
+例如，V2 新收录的历史正文 `I've been impressed by the reusable beeswax wraps I recently purchased for food storage.` 对应 ID `stale_m_0138a28ba0bb09619c960394`，出处为 S10、发言 8。它的新增说明取消条数上限后保留了更多原句。该句按历史背景入库。旧版 104 条的逐句取舍见 [Austin V1 抽取示例](stale_austin_extraction_walkthrough.zh.md)。
 
 下面是该场景 **V2 base** 的三条实际记录节选。`queries.jsonl` 和 `gold.jsonl` 各一条；`memories.jsonl` 除所示官方旧句外，还有 266 条历史。扩增版还会加入上述 7 条合成记忆，并把 4 个合成目标加入金标。
 
@@ -162,4 +162,4 @@ Austin 场景 `7c0ae4e7-6b5a-42a2-891b-0ccf553bfe7f` 的位置是 `[13, 33]`。�
 
 这些检查证明结构、来源、边界和继承符合约定；不会证明合成标签百分之百正确，也不会证明所有背景都与新记忆相容。新增背景不在金标和待定列表内，是当前数据政策，不是语义负例结论。检索指标须按[已标注目标口径](evaluation_protocol.zh.md)解释。
 
-构建脚本本身不划分 Dev/Test，也不选“表现好的场景”。60 场景实验选择属于实验协议：V1 固定选择 30 T1+30 T2，V2 复用同样 ID/顺序与查询。V2 是同场景扩库复测，不是新增的独立测试集。具体结果和跨版本限制见[最新 V2 报告](../reports/stale_v2_60scene_bipolar_seed20261122_experiment.md)。
+历史 60 场景由实验协议固定选择（T1、T2 各 30 个），V2 复用同一批 ID、顺序与查询。论文主表采用 V2 全部 400 个场景，其中包含开发阶段使用过的场景。[正文实验结果](../reports/stale_v2_paper_results.zh.md)

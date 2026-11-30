@@ -85,7 +85,7 @@ fi
 cd /home/dzp/paper/memory-comparison-retrieval
 .venv/bin/python -m memory_retrieval \
   --dataset data/stale_scenarios_v2/augmented/scenarios/T1/7c0ae4e7-6b5a-42a2-891b-0ccf553bfe7f \
-  --arms all anchored_probes_only anchored_pos_diffusion
+  --arms anchored_pos_diffusion anchored_probes_only
 ```
 
 严格复测 V1 已选 60 个场景时，使用 [run_stale_v2_60scene.py](../scripts/run_stale_v2_60scene.py)。它依赖服务器保存的 V1 协议、选择、输入与排名，核对冻结主包/模型/输入哈希，并从 `.env` 检查与 V1 相同的模型配置。普通从 Git 克隆且没有这些历史产物的环境，不能直接执行该固定复测入口。
@@ -97,4 +97,4 @@ cd /home/dzp/paper/memory-comparison-retrieval
 # 只恢复上一次准备完成的目录时，使用同一明确路径并加 --resume。
 ```
 
-该脚本会把摘要写到固定的 `reports/stale_v2_60scene_bipolar_seed20261122_experiment.md`，不同复测可更新这份摘要；各次原始结果以自己的输出目录为准。已有完成实验无需为阅读文档而重跑。最新报告、数据版本和已实现指标见[评测口径](evaluation_protocol.zh.md)。
+历史 60 场景复测脚本会另行发布一份运行摘要。论文使用的 400 场景排名和统计底稿可以直接在服务器离线复核。[全量结果复核说明](stale_v2_suite.md) · [评测口径](evaluation_protocol.zh.md)

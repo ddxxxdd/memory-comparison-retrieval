@@ -1,4 +1,6 @@
-# 四维失效/冲突探针与旧记忆库双极图扩散（`anchored_bipolar_diffusion`）
+# 旧版：四维失效/冲突探针与双极图扩散（`anchored_bipolar_diffusion`）
+
+> 版本说明（2026-11-27）：本文保留含负向压制的三模块历史设计。论文最终主方法为“冲突探针＋一步正向图扩散”，详见[新方法文档](conflict_probes_positive_diffusion_method.zh.md)。下文的“当前”均指旧版形成时的实现；历史公式与流程不改写。
 
 给定待写入的新记忆 $q$ 和同一用户的旧记忆库 $\mathcal{M}=\{m_1,\dots,m_N\}$，目标是把与 $q$ 矛盾、或因 $q$ 而失效的旧记忆排进前 $K$ 名，供下游逐条核查。检索时 LLM 只读 $q$，旧库通过冻结向量参与评分。[主包实现](../memory_retrieval/bipolar_graph.py)
 
@@ -136,7 +138,7 @@ $$\mathbf{r} = (1-\alpha)\,\mathbf{r}_0 + \alpha\,(P\,\mathbf{z}_{\text{pos}}) -
 | `anchored_pos_diffusion` | $(1-\alpha)\mathbf{r}_0 + \alpha P\mathbf{z}_{\text{pos}}$ | 加入正种子的邻域信号 |
 | `anchored_bipolar_diffusion` | $(1-\alpha)\mathbf{r}_0 + \alpha P\mathbf{z}_{\text{pos}} - \beta(\mathbf{z}_{\text{neg}} + \alpha P\mathbf{z}_{\text{neg}})$ | 完整方法，加入自身与邻域的负向惩罚 |
 
-模块的实测贡献须绑定数据版本。当前 V2 数值见[最新 60 场景实验](../reports/stale_v2_60scene_bipolar_seed20261122_experiment.md)；[V1 模块收益与误伤核验](../reports/stale_unseen_60scene_native_bank_and_module_audit_seed20261122.md)用于历史诊断，不能把其中 Qwen 或原生单目标结论当作 V2 结果。
+这三个实验臂在 STALE V2 上的冻结结果仍可按版本查阅。论文两模块消融采用全量 400 场景。[历史版本的统计记录](../reports/stale_v2_paper_evidence.zh.md) · [论文主表和消融表](../reports/stale_v2_paper_results.zh.md)
 
 ## 四、执行流程与计算边界
 
