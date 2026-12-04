@@ -1,20 +1,24 @@
 # 写入时的隐式冲突与状态失效检索
 
-写入新记忆时，系统从该场景的旧库中找出与它冲突或因它而失效的旧记忆。论文方法先生成四条可能失效的旧陈述，再用冻结 BGE 匹配旧库，并在相似旧记忆之间做一步正向图扩散。评分输出排名前十的核查候选。[研究问题](docs/research_problem_and_objectives.md) · [最终方法和算例](docs/conflict_probes_positive_diffusion_method.zh.md)
+写入新记忆时，系统从该场景的旧库中找出与它冲突或因它而失效的旧记忆。当前三步法为**四维违例探针＋旧库中心性校准＋一步正向图扩散**：一次 LLM 请求提供初始线索，冻结 BGE 匹配旧库，按库内平均相似度校准分数并重选正分种子，再用旧库邻接补充评分。输出前十条待核查候选。[研究问题](docs/research_problem_and_objectives.md) · [方法公式与算例](docs/conflict_probes_positive_diffusion_method.zh.md)
 
-**论文实验结果**使用 STALE V2 的 400 个场景。表 1 比较完整方法与七个基线配置，报告 R@5、R@10、NDCG@10 和前十命中的官方目标数。表 2 用同一批场景比较完整方法、仅冲突探针和通用冲突四改写加正向图扩散。候选分析用实际条数说明前十里找回了多少目标、混入了多少相容记忆。[两张核心实验表与分析](reports/stale_v2_paper_results.zh.md) · [评测口径](docs/evaluation_protocol.zh.md)
+**已完成结果**：STALE 排除 Dev 的 370 场景上，三步法 R@10 为 81.22%，旧两步法为 74.43%；含 Dev 的全量 400 场景为 81.47% 对 74.66%。报告同时列纯原生库、历史 Qwen 60、Dev 消融和改造版 MS MARCO 100 的不利结果，不宣称普遍提升。[实验总览](reports/stale_v2_paper_results.zh.md) · [评测口径](docs/evaluation_protocol.zh.md)
+
+**效率测量**：旧两步法已有 8 方法 × 60 场景完整分步骤计时（平均完整 16.898 秒、在线 8.911 秒）；最新三步法目前有缓存向量和图上的检索计时，尚无同协议端到端实测，不能混用版本。[效率与共享成本](reports/stale_v2_method_efficiency_summary.zh.md)
 
 ## 写作和复核入口
 
 | 用途 | 文件 |
 |---|---|
-| 论文表 1、表 2 和前十候选构成 | [正文实验结果](reports/stale_v2_paper_results.zh.md) |
-| 逐场景指标、配对统计与来源 | [实验统计底稿](reports/stale_v2_paper_evidence.zh.md) |
+| 三步法主表、消融、配对检验与适用边界 | [实验总览](reports/stale_v2_paper_results.zh.md) |
+| 三步法 370/400、纯原生库、Qwen 原始汇总 | [中心性冻结复测](reports/stale_v2_frozen_bank_centrality_eval.md) |
+| 各方法分步骤时间、在线与建库成本 | [效率综合报告](reports/stale_v2_method_efficiency_summary.zh.md) |
+| 历史两步法逐场景统计与来源 | [实验统计底稿](reports/stale_v2_paper_evidence.zh.md) |
 | 三份 JSONL 的字段、分场景旧库与金标 | [STALE 构建规范](docs/stale_dataset_construction.zh.md) · [服务器构建与验收](docs/stale_v2_server_run.zh.md) |
 | 全量排名的运行目录与复核命令 | [400 场景实验说明](docs/stale_v2_suite.md) |
 | 历史设计 | [含负向压制的旧版方法](docs/anchored_bipolar_diffusion_method_summary.md) |
 
-服务器保存完整 STALE V2 扩增库和论文排名。本地可阅读两张表和统计底稿。每条 `queries.jsonl` 查询通过 `scenario_id` 选择自己的旧库，通过 `query_id` 对应 `gold.jsonl`。V2 共 400 个官方目标和 1,818 个合成目标。
+服务器保存完整 STALE V2 扩增库和论文排名。本地可阅读方法文档、效果与效率总览及统计底稿。每条 `queries.jsonl` 查询通过 `scenario_id` 选择自己的旧库，通过 `query_id` 对应 `gold.jsonl`。V2 共 400 个官方目标和 1,818 个合成目标。
 
 ## 复核已有结果
 
@@ -25,11 +29,13 @@
 .venv/bin/python -B -m pytest -q -p no:cacheprovider tests
 ```
 
-`reports/` 顶层的两份报告用于论文写作和复核。正式、探索和中断运行的原始文件按各自的运行目录保存在 `runs/experiments/`，包括排名、向量、请求记录、协议和运行日志。旧网关的记录沿用各自的目录名和配置。历史实验的机器可读结果也保留在原路径。
+`reports/` 中的总览用于写作；各批次冻结报告用于复核。上面的统计检查命令校验历史两步法底稿，不代表所有新实验都由该命令核验。正式、探索和中断运行原始文件按各自目录保存在 `runs/experiments/`，包括排名、向量、请求、协议和日志；历史网关与机器可读结果保留原路径。
 
-## 复现单个场景
+## 实现入口与历史单场景复现
 
-下面的命令在服务器上为 Austin 场景新建一次实验。主包的历史默认臂含负向压制，复现论文主方法需显式传 `anchored_pos_diffusion`。去图消融使用 `anchored_probes_only`。通用冲突四改写及其加图对照共用一次文本生成和一个独立实验入口。[通用冲突四改写脚本](scripts/run_stale_v2_generic_conflict_comparison.py)
+三步法的精确冻结评测位于 [run_stale_v2_frozen_bank_centrality_eval.py](scripts/run_stale_v2_frozen_bank_centrality_eval.py)，稀疏实现为 [SparseGraph.retrieve](memory_retrieval/sparse_ann.py)，需显式设置 `calibrate_centrality=True`。[稀疏/ANN 配对核验入口](scripts/run_sparse_ann_bank_centrality.py)
+
+下面的命令会新建**历史两步法**单场景实验，不含中心性校准。主包历史默认臂含负向压制，显式传 `anchored_pos_diffusion` 才是不含负向扣分的两步法；`anchored_probes_only` 为仅探针。通用冲突四改写及其加图对照共用生成和独立入口。[通用四改写脚本](scripts/run_stale_v2_generic_conflict_comparison.py)
 
 ```bash
 scene='data/stale_scenarios_v2/augmented/scenarios/T1/7c0ae4e7-6b5a-42a2-891b-0ccf553bfe7f'
