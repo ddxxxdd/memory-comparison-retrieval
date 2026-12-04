@@ -1,3 +1,5 @@
+from hashlib import sha256
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -6,6 +8,7 @@ import pytest
 from memory_retrieval.baselines import rank
 from memory_retrieval.bipolar_graph import build_knn_transition, compute_bipolar_diffusion_scores
 from memory_retrieval.sparse_ann import GRAPH_K, SparseGraph, best, probe_scores
+from scripts import run_sparse_ann_bank_centrality as calibration_runner
 from scripts import run_sparse_ann_conflict_retrieval as runner
 
 
@@ -63,6 +66,128 @@ def test_approximate_query_includes_reverse_neighbors_beyond_probe_pool(monkeypa
     score = result.scores[result.positions.tolist().index(receiver)]
     assert score >= float((1 - runner.ALPHA) * probe_scores(bank[receiver:receiver + 1], probes)[0]
                           + runner.ALPHA * probe_scores(bank[seed:seed + 1], probes)[0]) - 1e-6
+
+
+@pytest.mark.parametrize("approximate", (False, True))
+def test_calibrated_scores_match_frozen_formula_after_updates_and_exclusion(approximate):
+    bank = vectors(16)
+    ids = [f"m{index:02d}" for index in range(len(bank))]
+    probes = bank[[0, 6, 10, 15]]
+    graph = SparseGraph(bank, ids, approximate=approximate)
+    graph.delete(ids[3])
+    graph.insert("replacement", vectors(30)[-1])
+    for excluded in (None, ids[6]):
+        active_ids = sorted(set(graph.slots) - {excluded})
+        active = graph.bank[[graph.slots[memory_id] for memory_id in active_ids]]
+        docs = [SimpleNamespace(memory_id=memory_id) for memory_id in active_ids]
+        centrality = active @ active.mean(axis=0, dtype=np.float64)
+        corrected = (probe_scores(active, probes) - (centrality - centrality.mean())).astype(np.float32)
+        seeds = rank(corrected, docs)[:runner.TOP_SEEDS]
+        strengths = np.zeros_like(corrected)
+        strengths[seeds] = corrected[seeds].clip(min=0)
+        transition = build_knn_transition(active, docs, k=GRAPH_K)
+        expected = (1 - runner.ALPHA) * corrected + runner.ALPHA * (transition @ strengths)
+        expected_order = rank(expected, docs)
+        result = graph.retrieve(probes, approximate_probes=approximate, calibrate_centrality=True,
+                                exclude_id=excluded, count=len(active))
+        assert graph.ids[result.seeds].tolist() == [active_ids[position] for position in seeds]
+        assert graph.ids[result.positions].tolist() == [active_ids[position] for position in expected_order]
+        np.testing.assert_allclose(result.scores, expected[expected_order], atol=1e-6, rtol=0)
+
+
+def test_hnsw_search_uses_calibrated_direction_before_candidate_cutoff():
+    angles = np.concatenate((np.linspace(0.05, 0.57, 105), [-np.arccos(0.8)]))
+    bank = np.stack((np.cos(angles), np.sin(angles)), axis=1).astype(np.float32)
+    graph = SparseGraph(bank, [f"m{index:03d}" for index in range(len(bank))], approximate=True)
+    probes = np.tile(np.array([1, 0], dtype=np.float32), (4, 1))
+    original = graph.retrieve(probes, approximate_probes=True)
+    calibrated = graph.retrieve(probes, approximate_probes=True, calibrate_centrality=True)
+    assert len(bank) - 1 not in original.seeds
+    assert calibrated.seeds[0] == calibrated.positions[0] == len(bank) - 1
+
+
+def test_calibrated_hnsw_scores_graph_added_candidate(monkeypatch):
+    bank = vectors(20)
+    graph = SparseGraph(bank, [f"m{index:02d}" for index in range(len(bank))], approximate=True)
+    probes = bank[:4]
+    centroid = bank.mean(axis=0, dtype=np.float64)
+    centrality = bank @ centroid
+    corrected = (probe_scores(bank, probes) - (centrality - centrality.mean())).astype(np.float32)
+    seed = int(np.argmax(corrected[:4]))
+    receiver = len(bank) - 1
+    graph.incoming = [{} for _ in bank]
+    graph.incoming[seed][receiver] = np.float32(1)
+
+    def search(queries, count, ef, excluded=None, forbidden=-1):
+        np.testing.assert_array_equal(queries, (probes - centroid).astype(np.float32))
+        for _ in queries:
+            yield np.arange(4, dtype=np.int32)
+
+    monkeypatch.setattr(graph, "_search", search)
+    result = graph.retrieve(probes, approximate_probes=True, calibrate_centrality=True)
+    assert result.expanded_candidates == 1
+    score = result.scores[result.positions.tolist().index(receiver)]
+    assert score == pytest.approx((1 - runner.ALPHA) * corrected[receiver] + runner.ALPHA * corrected[seed], abs=1e-6)
+
+
+def test_calibrated_diffusion_clips_negative_seed_strength():
+    bank = np.tile(np.array([1, 0], dtype=np.float32), (8, 1))
+    graph = SparseGraph(bank, [f"m{index:02d}" for index in range(len(bank))], approximate=False)
+    result = graph.retrieve(-bank[:4], calibrate_centrality=True)
+    np.testing.assert_array_equal(result.scores, np.full(len(bank), -(1 - runner.ALPHA), dtype=np.float32))
+
+
+def test_calibration_experiment_pairs_original_and_calibrated_on_the_same_graphs(monkeypatch):
+    bank = vectors(16)
+    ids = [f"m{index:02d}" for index in range(len(bank))]
+    graphs = [SparseGraph(bank, ids, approximate=approximate) for approximate in (False, True)]
+    calls = []
+    retrieve = SparseGraph.retrieve
+
+    def track(graph, probes, **settings):
+        calls.append((graph, settings["approximate_probes"], settings["calibrate_centrality"], settings["exclude_id"]))
+        return retrieve(graph, probes, **settings)
+
+    monkeypatch.setattr(SparseGraph, "retrieve", track)
+    rows = calibration_runner.score_query(graphs, "m01", bank[:4], exclude_id="m01")
+    assert calls == [(graph, approximate, calibrated, "m01")
+                     for graph, approximate in ((graphs[0], False), (graphs[1], False), (graphs[1], True))
+                     for calibrated in (False, True)]
+    for variant in ("original", "calibrated"):
+        assert [row["arm"] for row in rows[variant]] == list(calibration_runner.ARMS)
+    assert rows["original"][0]["scores"] != rows["calibrated"][0]["scores"]
+
+
+def test_calibration_report_can_recover_publication_without_rescoring(tmp_path, monkeypatch):
+    monkeypatch.setattr(calibration_runner, "ROOT", tmp_path)
+    monkeypatch.setattr(calibration_runner.frozen, "EXPERIMENTS", tmp_path / "runs")
+    output = calibration_runner.frozen.EXPERIMENTS / calibration_runner.RUNS["dev"]
+    output.mkdir(parents=True)
+    report = tmp_path / "reports" / f"{output.name.replace('-', '_')}.md"
+    report.parent.mkdir()
+    body = b"published report\n"
+    (output / "report.zh.md").write_bytes(body)
+    runner.WRITE(output / "summary.json", {"artifacts_sha256": {"report.zh.md": sha256(body).hexdigest()}})
+
+    def rescore(*args):
+        pytest.fail("Report recovery must not run the experiment")
+
+    def fail_link(*args):
+        raise PermissionError("simulated link failure")
+
+    monkeypatch.setattr(calibration_runner, "dev_run", rescore)
+    link = os.link
+    monkeypatch.setattr(os, "link", fail_link)
+    with pytest.raises(PermissionError, match="simulated link failure"):
+        calibration_runner.main(["dev", "--publish-report"])
+    assert not report.exists()
+    monkeypatch.setattr(os, "link", link)
+    calibration_runner.main(["dev", "--publish-report"])
+    assert report.read_bytes() == body
+    report.write_bytes(b"different report\n")
+    with pytest.raises(FileExistsError):
+        calibration_runner.main(["dev", "--publish-report"])
+    assert report.read_bytes() == b"different report\n"
 
 
 def test_exact_delete_insert_matches_fresh_graph_and_lexical_tie():

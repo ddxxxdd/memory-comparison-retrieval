@@ -24,8 +24,12 @@ def best(positions, values, ids, count):
     return positions[order], values[order]
 
 
-def probe_scores(bank, probes):
-    return np.maximum.reduce([bank @ probe for probe in probes])
+def probe_scores(bank, probes, *, centroid=None):
+    initial = np.maximum.reduce([bank @ probe for probe in probes])
+    if centroid is None:
+        return initial
+    centrality = np.einsum("ij,j->i", bank, centroid, dtype=np.float64)
+    return (initial - (centrality - centroid @ centroid)).astype(initial.dtype)
 
 
 @dataclass
@@ -45,6 +49,7 @@ class SparseGraph:
             raise ValueError("Expected finite FP32 unit vectors and unique memory IDs")
         self.approximate = approximate
         self.size = self.active_count = len(bank)
+        self._vector_sum = bank.sum(axis=0, dtype=np.float64)
         capacity = len(bank) + reserve
         self.bank = np.empty((capacity, bank.shape[1]), dtype=np.float32)
         self.bank[:self.size] = bank
@@ -190,28 +195,35 @@ class SparseGraph:
                 candidates = np.flatnonzero((values > 0) & (values >= threshold)).astype(np.int32)
                 self._replace(row, *best(candidates, values[candidates], self.ids, CACHED_K))
 
-    def retrieve(self, probes, *, approximate_probes=False, exclude_id=None, count=10):
+    def retrieve(self, probes, *, approximate_probes=False, calibrate_centrality=False, exclude_id=None, count=10):
         if probes.shape != (4, self.bank.shape[1]) or probes.dtype != np.float32 or not np.isfinite(probes).all():
             raise ValueError("Expected four finite FP32 probes in corpus dimensions")
         if approximate_probes and self.index is None:
             raise ValueError("Approximate probes require an HNSW index")
         excluded = self.slots[exclude_id] if exclude_id is not None else -1
+        centroid = None
+        eligible_count = self.active_count - int(excluded >= 0)
+        if calibrate_centrality and eligible_count:
+            total = self._vector_sum if excluded < 0 else self._vector_sum - self.bank[excluded]
+            centroid = total / eligible_count
         if approximate_probes:
-            pool = np.unique(np.concatenate(list(self._search(probes, PROBE_K, SEARCH_EF, forbidden=excluded))))
-            initial = probe_scores(self.bank[pool], probes)
+            search_probes = probes if centroid is None else (probes - centroid).astype(probes.dtype)
+            pool = np.unique(np.concatenate(list(self._search(search_probes, PROBE_K, SEARCH_EF, forbidden=excluded))))
+            initial = probe_scores(self.bank[pool], probes, centroid=centroid)
         else:
             pool = np.flatnonzero(self.alive[:self.size]).astype(np.int32)
             if excluded >= 0:
                 pool = pool[pool != excluded]
-            initial = probe_scores(self.bank[:self.size], probes)[pool]
+            initial = probe_scores(self.bank[:self.size], probes, centroid=centroid)[pool]
         seeds, strengths = best(pool, initial, self.ids, TOP_SEEDS)
         removed = self.incoming[excluded] if excluded >= 0 else {}
         bonus = defaultdict(np.float32)
-        for seed, value in zip(seeds, strengths, strict=True):
+        strength = {seed: value for seed, value in zip(seeds, strengths, strict=True)
+                    if not calibrate_centrality or value > 0}
+        for seed, value in strength.items():
             for row, weight in self.incoming[seed].items():
                 if row != excluded and row not in removed:
                     bonus[row] += weight * value
-        strength = dict(zip(seeds, strengths, strict=True))
         for row in removed:
             neighbors, values = self._cache(row, excluded)
             if self.approximate and len(neighbors) < min(GRAPH_K, self.active_count - 2):
@@ -224,7 +236,8 @@ class SparseGraph:
         if approximate_probes and bonus:
             additions = np.setdiff1d(np.fromiter(bonus, dtype=np.int32), pool, assume_unique=True)
             if len(additions):
-                initial = np.concatenate((initial, probe_scores(self.bank[additions], probes)))
+                additional_scores = probe_scores(self.bank[additions], probes, centroid=centroid)
+                initial = np.concatenate((initial, additional_scores))
         candidates = np.concatenate((pool, additions)) if len(additions) else pool
         scores = (1 - ALPHA) * initial
         if bonus:
@@ -243,6 +256,10 @@ class SparseGraph:
         affected = np.fromiter(self.incoming[row] if self.approximate else self.cached_by[row], dtype=np.int32)
         self.alive[row] = False
         self.active_count -= 1
+        if self.active_count:
+            self._vector_sum -= self.bank[row]
+        else:
+            self._vector_sum.fill(0.0)
         if self.approximate:
             self.deleted.append(row)
         else:
@@ -291,6 +308,7 @@ class SparseGraph:
         self.alive[row] = True
         self.size = max(self.size, row + 1)
         self.active_count += 1
+        self._vector_sum += vector
         if self.approximate:
             self.index.add(vector[None])
         positive = values > 0
