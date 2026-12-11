@@ -1,6 +1,10 @@
 # 写入时的隐式冲突与状态失效检索
 
-写入新记忆时，系统从该场景的旧库中找出与它冲突或因它而失效的旧记忆。当前三步法为**四维违例探针＋旧库中心性校准＋一步正向图扩散**：一次 LLM 请求提供初始线索，冻结 BGE 匹配旧库，按库内平均相似度校准分数并重选正分种子，再用旧库邻接补充评分。输出前十条待核查候选。[研究问题](docs/research_problem_and_objectives.md) · [方法公式与算例](docs/conflict_probes_positive_diffusion_method.zh.md)
+**当前方法设计（2026-12-11）：[新旧状态对照检索：线性余弦、四探针均值版](docs/state_contrast_mean_probes_method.zh.md)。** 新记忆原句与四探针均值分别表示新状态与可能失效的旧状态；对照两者并结合旧库强关联图，给单条旧记忆排序。以下保留旧版实验和复现入口，其指标不属于本次定稿。
+
+## 旧版方法与实验记录
+
+写入新记忆时，系统从该场景的旧库中找出与它冲突或因它而失效的旧记忆。旧版三步法为**四维违例探针＋旧库中心性校准＋一步正向图扩散**：一次 LLM 请求提供初始线索，冻结 BGE 匹配旧库，按库内平均相似度校准分数并重选正分种子，再用旧库邻接补充评分。输出前十条待核查候选。[研究问题](docs/research_problem_and_objectives.md) · [旧版方法公式与算例](docs/conflict_probes_positive_diffusion_method.zh.md)
 
 **已完成结果**：STALE 排除 Dev 的 370 场景上，三步法 R@10 为 81.22%，旧两步法为 74.43%；含 Dev 的全量 400 场景为 81.47% 对 74.66%。报告同时列纯原生库、历史 Qwen 60、Dev 消融和改造版 MS MARCO 100 的不利结果，不宣称普遍提升。[实验总览](reports/stale_v2_paper_results.zh.md) · [评测口径](docs/evaluation_protocol.zh.md)
 
