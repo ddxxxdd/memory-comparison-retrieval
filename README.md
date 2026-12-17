@@ -4,7 +4,7 @@
 
 ## 旧版方法与实验记录
 
-写入新记忆时，系统从该场景的旧库中找出与它冲突或因它而失效的旧记忆。旧版三步法为**四维违例探针＋旧库中心性校准＋一步正向图扩散**：一次 LLM 请求提供初始线索，冻结 BGE 匹配旧库，按库内平均相似度校准分数并重选正分种子，再用旧库邻接补充评分。输出前十条待核查候选。[研究问题](docs/research_problem_and_objectives.md) · [旧版方法公式与算例](docs/conflict_probes_positive_diffusion_method.zh.md)
+写入新记忆时，系统从该场景的旧库中找出与它冲突或因它而失效的旧记忆。当前方法为**四维旧状态探针＋新旧状态对照＋强关联旧记忆联立评分**：一次 LLM 请求生成四条探针，冻结 BGE 在同一旧库上计算新状态与旧状态的双中心化匹配分，再以强关联旧记忆构图并求解排序分数。输出是待核查候选排序，不自动判断冲突或更新记忆。[研究问题](docs/research_problem_and_objectives.md) · [当前方法公式与依据](docs/state_contrast_mean_probes_method.zh.md)
 
 **已完成结果**：STALE 排除 Dev 的 370 场景上，三步法 R@10 为 81.22%，旧两步法为 74.43%；含 Dev 的全量 400 场景为 81.47% 对 74.66%。报告同时列纯原生库、历史 Qwen 60、Dev 消融和改造版 MS MARCO 100 的不利结果，不宣称普遍提升。[实验总览](reports/stale_v2_paper_results.zh.md) · [评测口径](docs/evaluation_protocol.zh.md)
 
@@ -39,7 +39,7 @@
 
 三步法的精确冻结评测位于 [run_stale_v2_frozen_bank_centrality_eval.py](scripts/run_stale_v2_frozen_bank_centrality_eval.py)，稀疏实现为 [SparseGraph.retrieve](memory_retrieval/sparse_ann.py)，需显式设置 `calibrate_centrality=True`。[稀疏/ANN 配对核验入口](scripts/run_sparse_ann_bank_centrality.py)
 
-下面的命令会新建**历史两步法**单场景实验，不含中心性校准。主包历史默认臂含负向压制，显式传 `anchored_pos_diffusion` 才是不含负向扣分的两步法；`anchored_probes_only` 为仅探针。通用冲突四改写及其加图对照共用生成和独立入口。[通用四改写脚本](scripts/run_stale_v2_generic_conflict_comparison.py)
+下面的命令会新建**历史两步法**单场景实验，不含新旧状态对照。当前 CLI 默认臂为 `state_contrast_graph`；显式传 `anchored_pos_diffusion` 运行历史正向扩散法，`anchored_bipolar_diffusion` 运行历史双极扩散法，`anchored_probes_only` 运行仅探针基线。通用冲突四改写及其加图对照共用生成和独立入口。[通用四改写脚本](scripts/run_stale_v2_generic_conflict_comparison.py)
 
 ```bash
 scene='data/stale_scenarios_v2/augmented/scenarios/T1/7c0ae4e7-6b5a-42a2-891b-0ccf553bfe7f'

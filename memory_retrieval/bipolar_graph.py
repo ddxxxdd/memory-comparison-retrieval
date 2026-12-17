@@ -31,6 +31,12 @@ Keep the same subject, referents, and applicable temporal scope. Express each ol
 '''
 ANCHORED_PROMPT_SHA256 = hashlib.sha256(ANCHORED_FOUR_DIM_PROMPT.encode("utf-8")).hexdigest()
 ANCHORED_METHODS = ("anchored_bipolar_diffusion", "anchored_probes_only", "anchored_pos_diffusion")
+STATE_CONTRAST_METHOD = "state_contrast_graph"
+GRAPH_METHODS = (*ANCHORED_METHODS, STATE_CONTRAST_METHOD)
+STATE_CONTRAST_K = 5
+STATE_CONTRAST_EDGE_SIGMA = 2.0
+STATE_CONTRAST_BETA = 2.0
+STATE_CONTRAST_LAMBDA = 2.5
 NEGATION = re.compile(r"\b(?:not|never|no|none|neither|nor|nothing|nobody|nowhere|cannot|without)\b|n['’]t\b", re.I)
 
 
@@ -103,10 +109,15 @@ def extract_anchored_probes(client, queries, max_workers=4):
 
     def generate(query):
         call_started = time.perf_counter()
-        request = {"model": client.settings.llm_model, "temperature": 0.0, "reasoning_effort": "none",
-                   "response_format": {"type": "json_object"},
+        request = {"model": client.settings.llm_model,
                    "messages": [{"role": "system", "content": ANCHORED_FOUR_DIM_PROMPT},
                                 {"role": "user", "content": canonical_json({"query": query["content"]})}]}
+        if client.settings.llm_temperature is not None:
+            request["temperature"] = client.settings.llm_temperature
+        if client.settings.llm_json_mode:
+            request["response_format"] = {"type": "json_object"}
+        if client.settings.llm_reasoning_effort:
+            request["reasoning_effort"] = client.settings.llm_reasoning_effort
         response = client._post(endpoint(client.settings.llm_base_url, "chat/completions"),
                                 client.settings.llm_api_key, request, "anchored_four_dimension")
         try:
@@ -177,3 +188,72 @@ def compute_bipolar_diffusion_scores(q_vec, viol_vecs, bank, transition, docs, *
     bipolar = positive - beta * (z_neg + alpha * (transition @ z_neg))
     return {"anchored_probes_only": r0, "anchored_pos_diffusion": positive,
             "anchored_bipolar_diffusion": bipolar}
+
+
+def _as_unit_matrix(values, name, *, allow_empty=False):
+    matrix = np.asarray(values, dtype=np.float64)
+    if (matrix.ndim != 2 or matrix.shape[1] == 0 or (not allow_empty and len(matrix) == 0)
+            or not np.isfinite(matrix).all()):
+        raise ValueError(f"{name} must be a finite two-dimensional vector matrix")
+    norms = np.linalg.norm(matrix, axis=1)
+    if not np.allclose(norms, 1.0, atol=1e-5, rtol=0):
+        raise ValueError(f"{name} must contain unit vectors")
+    return matrix / norms[:, None]
+
+
+def build_state_contrast_graph(bank, docs):
+    """Build the symmetric, thresholded Top-k graph on original unit vectors."""
+    bank = _as_unit_matrix(bank, "bank", allow_empty=True)
+    count = len(bank)
+    if count != len(docs):
+        raise ValueError("bank must contain one vector per document")
+    if count == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if count == 1:
+        return np.zeros((1, 1), dtype=np.float64)
+
+    similarities = bank @ bank.T
+    off_diagonal = similarities[~np.eye(count, dtype=bool)]
+    threshold = off_diagonal.mean() + STATE_CONTRAST_EDGE_SIGMA * off_diagonal.std()
+    directed = np.zeros_like(similarities)
+    for index, row in enumerate(similarities):
+        neighbors = [candidate for candidate in rank(row, docs) if candidate != index][:STATE_CONTRAST_K]
+        directed[index, neighbors] = np.maximum(0.0, row[neighbors] - threshold)
+    weights = 0.5 * (directed + directed.T)
+    np.fill_diagonal(weights, 0.0)
+    return weights
+
+
+def compute_state_contrast_scores(q_vec, viol_vecs, bank, weights):
+    """Solve the frozen double-centered state-contrast graph equation exactly."""
+    bank = _as_unit_matrix(bank, "bank")
+    query = np.asarray(q_vec, dtype=np.float64)
+    probes = _as_unit_matrix(viol_vecs, "viol_vecs")
+    weights = np.asarray(weights, dtype=np.float64)
+    count, dimension = bank.shape
+    if query.shape != (dimension,):
+        raise ValueError("q_vec must be a finite unit vector matching bank dimensions")
+    query = _as_unit_matrix(query[None, :], "q_vec")[0]
+    if probes.shape != (4, dimension):
+        raise ValueError("viol_vecs must contain exactly four unit vectors matching bank dimensions")
+    if (weights.shape != (count, count) or not np.isfinite(weights).all()
+            or np.any(weights < 0) or not np.allclose(weights, weights.T, atol=1e-12, rtol=0)
+            or np.any(np.diag(weights) != 0)):
+        raise ValueError("weights must be a finite symmetric nonnegative graph with a zero diagonal")
+
+    bank_mean = bank.mean(axis=0)
+    centered_bank = bank - bank_mean
+    probe_mean = probes.mean(axis=0)
+    old_state_score = centered_bank @ (probe_mean - bank_mean)
+    new_state_score = centered_bank @ (query - bank_mean)
+    initial = old_state_score - old_state_score.min()
+    penalty_difference = np.maximum(0.0, new_state_score - old_state_score)
+
+    degree = weights.sum(axis=1)
+    laplacian = np.diag(degree) - weights
+    system = (np.eye(count) + STATE_CONTRAST_LAMBDA * laplacian
+              + STATE_CONTRAST_BETA * np.diag(penalty_difference))
+    scores = np.linalg.solve(system, initial)
+    if not np.isfinite(scores).all():
+        raise ValueError("state-contrast solve produced nonfinite scores")
+    return scores

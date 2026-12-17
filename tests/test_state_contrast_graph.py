@@ -1,0 +1,82 @@
+import numpy as np
+
+from memory_retrieval.baselines import rank
+from memory_retrieval.bipolar_graph import (STATE_CONTRAST_BETA, STATE_CONTRAST_EDGE_SIGMA,
+    STATE_CONTRAST_K, STATE_CONTRAST_LAMBDA, build_state_contrast_graph,
+    compute_state_contrast_scores)
+from memory_retrieval.data import Memory
+
+
+def documents(count):
+    return [Memory(f"memory-{index:02d}", "text", "test") for index in range(count)]
+
+
+def test_graph_matches_thresholded_topk_symmetrization():
+    generator = np.random.default_rng(20261214)
+    bank = generator.normal(size=(36, 24))
+    bank /= np.linalg.norm(bank, axis=1, keepdims=True)
+    bank[1] = bank[0] + 0.01 * bank[1]
+    bank[1] /= np.linalg.norm(bank[1])
+    docs = documents(len(bank))
+    original = bank.copy()
+
+    actual = build_state_contrast_graph(bank, docs)
+
+    similarities = bank @ bank.T
+    off_diagonal = similarities[~np.eye(len(bank), dtype=bool)]
+    threshold = off_diagonal.mean() + STATE_CONTRAST_EDGE_SIGMA * off_diagonal.std()
+    directed = np.zeros_like(similarities)
+    for index, row in enumerate(similarities):
+        neighbors = [candidate for candidate in rank(row, docs) if candidate != index][:STATE_CONTRAST_K]
+        directed[index, neighbors] = np.maximum(0.0, row[neighbors] - threshold)
+    expected = 0.5 * (directed + directed.T)
+    np.fill_diagonal(expected, 0.0)
+
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-14)
+    np.testing.assert_array_equal(bank, original)
+    np.testing.assert_array_equal(actual, actual.T)
+    assert np.all(actual >= 0)
+    assert np.any(actual > 0)
+
+
+def test_scores_are_the_exact_all_candidate_linear_solution():
+    generator = np.random.default_rng(20261215)
+    values = generator.normal(size=(42, 24))
+    values /= np.linalg.norm(values, axis=1, keepdims=True)
+    bank = values[:36]
+    bank[1] = bank[0] + 0.01 * bank[1]
+    bank[1] /= np.linalg.norm(bank[1])
+    query = values[36]
+    probes = values[37:41]
+    weights = build_state_contrast_graph(bank, documents(len(bank)))
+
+    actual = compute_state_contrast_scores(query, probes, bank, weights)
+
+    bank_mean = bank.mean(axis=0)
+    centered_bank = bank - bank_mean
+    probe_mean = probes.mean(axis=0)
+    old_state_score = centered_bank @ (probe_mean - bank_mean)
+    new_state_score = centered_bank @ (query - bank_mean)
+    initial = old_state_score - old_state_score.min()
+    penalty = np.maximum(0.0, new_state_score - old_state_score)
+    degree = weights.sum(axis=1)
+    laplacian = np.diag(degree) - weights
+    system = (np.eye(len(bank)) + STATE_CONTRAST_LAMBDA * laplacian
+              + STATE_CONTRAST_BETA * np.diag(penalty))
+    expected = np.linalg.solve(system, initial)
+
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+    assert actual.shape == (len(bank),)
+    assert np.isfinite(actual).all()
+
+
+def test_singleton_library_returns_a_finite_score():
+    bank = np.array([[1.0, 0.0]])
+    query = np.array([0.0, 1.0])
+    probes = np.array([[0.0, 1.0], [1.0, 0.0], [0.0, -1.0], [-1.0, 0.0]])
+    weights = build_state_contrast_graph(bank, documents(1))
+
+    actual = compute_state_contrast_scores(query, probes, bank, weights)
+
+    np.testing.assert_array_equal(weights, np.zeros((1, 1)))
+    np.testing.assert_array_equal(actual, [0.0])

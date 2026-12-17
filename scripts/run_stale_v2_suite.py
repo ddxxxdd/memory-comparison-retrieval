@@ -5,6 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field, replace
+import importlib
 import json
 import math
 import os
@@ -41,6 +42,7 @@ from memory_retrieval.sparsecl import fused_order, ndcg_at_10, score_candidates
 from scripts import run_stale_unseen_60scene as main_script
 from scripts import run_stale_v2_60scene_llm_rewrite_baseline as rewrite_script
 from scripts import run_stale_v2_60scene_qwen_embedding as qwen_script
+from scripts.historical_v2_compat import HistoricalImplementation, select_implementation
 
 
 DATA = ROOT / "data/stale_scenarios_v2/augmented"
@@ -66,11 +68,57 @@ STAGES = ("main", "rewrite", "qwen", "sensitivity", "report")
 INPUT_NAMES = ("queries.jsonl", "memories.jsonl", "gold.jsonl")
 NAMES = {**main_script.NAMES, rewrite_script.HYDE: "通用 HyDE",
          rewrite_script.GENERIC_ONLY: "通用四改写", rewrite_script.GENERIC_BIPOLAR: "通用四改写＋双极扩散"}
+ACTIVE_HISTORICAL_IMPLEMENTATION = None
+EXTERNAL_MODEL_ROOT = MODEL_ROOT
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def activate_historical_implementation(implementation):
+    """Bind historical scoring helpers only after the protocol selects a snapshot."""
+    global ACTIVE_HISTORICAL_IMPLEMENTATION
+    global ANCHORED_FOUR_DIM_PROMPT, ANCHORED_PROMPT_SHA256
+    global build_knn_transition, compute_bipolar_diffusion_scores
+    global extract_anchored_probes, validate_anchored_probe_structure
+    global ranked_row, score_original_text, sparsecl_pools
+    global APIClient, APIError, usage_summary, BM25, reciprocal_rank_fusion
+    global Settings, endpoint, canonical_json, fingerprint, read_jsonl, sha256_file, write_jsonl
+    global Dataset, load_dataset, FrozenEncoder, MODEL_LOCK, MODEL_ROOT, verify_assets
+    global grouped_ranking_metrics, target_ids, fused_order, ndcg_at_10, score_candidates
+    ACTIVE_HISTORICAL_IMPLEMENTATION = implementation
+    if implementation.source == "snapshot":
+        graph = implementation.graph
+        experiment = implementation.experiment
+        modules = implementation.modules
+    else:
+        modules = {name: importlib.import_module(f"memory_retrieval.{name}")
+                   for name in ("api", "baselines", "config", "data", "dataset", "encoders",
+                                "evaluation", "sparsecl")}
+        graph = importlib.import_module("memory_retrieval.bipolar_graph")
+        experiment = importlib.import_module("memory_retrieval.experiment")
+    ANCHORED_FOUR_DIM_PROMPT = graph.ANCHORED_FOUR_DIM_PROMPT
+    ANCHORED_PROMPT_SHA256 = graph.ANCHORED_PROMPT_SHA256
+    build_knn_transition = graph.build_knn_transition
+    compute_bipolar_diffusion_scores = graph.compute_bipolar_diffusion_scores
+    extract_anchored_probes = graph.extract_anchored_probes
+    validate_anchored_probe_structure = graph.validate_anchored_probe_structure
+    ranked_row = experiment.ranked_row
+    score_original_text = experiment.score_original_text
+    sparsecl_pools = experiment.sparsecl_pools
+    APIClient, APIError, usage_summary = modules["api"].APIClient, modules["api"].APIError, modules["api"].usage_summary
+    BM25, reciprocal_rank_fusion = modules["baselines"].BM25, modules["baselines"].reciprocal_rank_fusion
+    Settings, endpoint = modules["config"].Settings, modules["config"].endpoint
+    for name in ("canonical_json", "fingerprint", "read_jsonl", "sha256_file", "write_jsonl"):
+        globals()[name] = getattr(modules["data"], name)
+    Dataset, load_dataset = modules["dataset"].Dataset, modules["dataset"].load_dataset
+    FrozenEncoder, MODEL_LOCK = modules["encoders"].FrozenEncoder, modules["encoders"].MODEL_LOCK
+    MODEL_ROOT, verify_assets = EXTERNAL_MODEL_ROOT, modules["encoders"].verify_assets
+    grouped_ranking_metrics, target_ids = modules["evaluation"].grouped_ranking_metrics, modules["evaluation"].target_ids
+    fused_order, ndcg_at_10 = modules["sparsecl"].fused_order, modules["sparsecl"].ndcg_at_10
+    score_candidates = modules["sparsecl"].score_candidates
 
 
 def read(path):
@@ -225,6 +273,12 @@ def load_main_history(full, input_hashes, settings):
     hashes = hash_files(path, names, published)
     hashes.update(hash_files(path, ["completion.json", "probe_cache.sqlite3"]))
     protocol, comparison = read(path / "protocol.json"), read(path / "comparison.json")
+    implementation = select_implementation(
+        {**protocol["code_sha256"], "model_lock.json": protocol["model_lock_sha256"]},
+        ROOT / "memory_retrieval",
+    )
+    implementation.verify()
+    activate_historical_implementation(implementation)
     require(protocol == comparison["protocol"] and protocol["dataset_version"] == "v2"
             and protocol["graph"] == GRAPH and protocol["prompt_sha256"] == ANCHORED_PROMPT_SHA256
             and protocol["probe_workers"] == WORKERS and tuple(protocol["methods"]) == MAIN_ARMS
@@ -233,7 +287,6 @@ def load_main_history(full, input_hashes, settings):
     require({key: value for key, value in protocol["llm"].items() if key not in {"url", "model"}}
             == {key: value for key, value in settings.llm_identity().items() if key not in {"url", "model"}},
             "LLM generation parameters differ from history")
-    verify_files(ROOT / "memory_retrieval", {**protocol["code_sha256"], "model_lock.json": protocol["model_lock_sha256"]})
     require(settings.llm_temperature == 0.0
             and settings.llm_json_mode and settings.llm_reasoning_effort == "none", "Expected the locked LLM configuration")
     selection = read(path / "selection.json")
@@ -386,6 +439,7 @@ class Suite:
     history: dict
     protocol: dict
     output: Path
+    implementation: HistoricalImplementation | None = None
     encoders: dict = field(default_factory=dict)
 
     @property
@@ -428,6 +482,8 @@ def preflight(stage, output):
     for name in required:
         history[name] = (load_rewrite_history(history["main"], settings) if name == "rewrite"
                          else load_supplement(name, history["main"], settings))
+    implementation = ACTIVE_HISTORICAL_IMPLEMENTATION
+    require(implementation is not None, "Historical implementation was not selected")
     package = {**history["main"].comparison["protocol"]["code_sha256"],
                "model_lock.json": history["main"].comparison["protocol"]["model_lock_sha256"]}
     helpers = hash_files(ROOT / "scripts", ("run_stale_unseen_60scene.py", "run_stale_v2_60scene_llm_rewrite_baseline.py",
@@ -455,7 +511,7 @@ def preflight(stage, output):
         require(output.is_dir() and not any(path.is_symlink() for path in output.rglob("*")), "Symlinked suite artifacts")
         require(read(output / "protocol.json") == protocol, "Saved suite protocol differs from current data/configuration")
         verify_files(output / "inputs", input_hashes)
-    return Suite(dataset, settings, history, protocol, output)
+    return Suite(dataset, settings, history, protocol, output, implementation)
 
 
 def request_path(folder, variant, query_id):
@@ -1258,7 +1314,7 @@ def execute_stage(suite, stage, resume, *, rebuild_report=False):
         for history in suite.history.values():
             verify_files(history.path, history.hashes)
         verify_files(DATA, suite.protocol["input_sha256"])
-        verify_files(ROOT / "memory_retrieval", suite.protocol["package_sha256"])
+        suite.implementation.verify()
         names = [path.relative_to(folder).as_posix() for path in folder.rglob("*")
                  if path.is_file() and path.name not in {"completion.json", "status.json", "attempts.json"} and path.suffix != ".tmp"]
         hashes = hash_files(folder, names)

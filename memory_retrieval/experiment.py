@@ -12,8 +12,12 @@ import numpy as np
 
 from .api import APIClient, usage_summary
 from .baselines import BM25, rank, reciprocal_rank_fusion
-from .bipolar_graph import (ANCHORED_METHODS, ANCHORED_PROMPT_SHA256, audit_anchored_probes,
-                            build_knn_transition, compute_bipolar_diffusion_scores, extract_anchored_probes)
+from .bipolar_graph import (ANCHORED_METHODS, ANCHORED_PROMPT_SHA256, GRAPH_METHODS,
+                            STATE_CONTRAST_BETA, STATE_CONTRAST_EDGE_SIGMA, STATE_CONTRAST_K,
+                            STATE_CONTRAST_LAMBDA, STATE_CONTRAST_METHOD, audit_anchored_probes,
+                            build_knn_transition, build_state_contrast_graph,
+                            compute_bipolar_diffusion_scores, compute_state_contrast_scores,
+                            extract_anchored_probes)
 from .config import Settings
 from .data import fingerprint, sha256_file, write_json, write_jsonl
 from .encoders import CPU_THREADS, MODEL_LOCK, FrozenEncoder, encode_groups
@@ -26,7 +30,7 @@ from .sparsecl import (INITIAL_RETRIEVAL_DEPTH, SPARSECL_SCORE_FORMULA, SPARSECL
 
 
 BASELINES = ("bm25", "dense", "hybrid", "sparsecl_arguana", "sparsecl_msmarco", "sparsecl_hotpotqa")
-MAIN_METHOD = "anchored_bipolar_diffusion"
+MAIN_METHOD = STATE_CONTRAST_METHOD
 LEGACY_METHOD = "ocsp_qr"
 ABLATION = "probes_only_no_ortho"
 
@@ -169,15 +173,23 @@ def score_sparsecl(dataset, methods, vectors, args, info):
 
 
 def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.2, beta=0.3):
-    rows = {name: {} for name in methods if name in ANCHORED_METHODS}
+    rows = {name: {} for name in methods if name in GRAPH_METHODS}
+    legacy_methods = set(ANCHORED_METHODS).intersection(rows)
+    use_state_contrast = STATE_CONTRAST_METHOD in rows
     for memory_idx, query_idx in dataset.groups().values():
         docs = [dataset.memories[i] for i in memory_idx]
         bank = vectors["memories"][memory_idx]
-        transition = build_knn_transition(bank, docs, k=k)
+        transition = build_knn_transition(bank, docs, k=k) if legacy_methods else None
+        state_graph = build_state_contrast_graph(bank, docs) if use_state_contrast else None
         for i in query_idx:
-            scores = compute_bipolar_diffusion_scores(
-                vectors["queries"][i], vectors["anchored_violation_probes"][i], bank, transition, docs,
-                top_seeds=top_seeds, alpha=alpha, beta=beta)
+            scores = {}
+            if legacy_methods:
+                scores.update(compute_bipolar_diffusion_scores(
+                    vectors["queries"][i], vectors["anchored_violation_probes"][i], bank, transition, docs,
+                    top_seeds=top_seeds, alpha=alpha, beta=beta))
+            if use_state_contrast:
+                scores[STATE_CONTRAST_METHOD] = compute_state_contrast_scores(
+                    vectors["queries"][i], vectors["anchored_violation_probes"][i], bank, state_graph)
             query = dataset.queries[i]
             for name in rows:
                 rows[name][query["query_id"]] = ranked_row(query, docs, name, scores[name])
@@ -190,8 +202,7 @@ def prepare_anchored_experiment(dataset, args, methods, output):
         raise ValueError("Anchored graph methods require the frozen BGE encoder")
     settings = Settings.from_env(args.env)
     cache = args.cache or output / "probe_cache.sqlite3"
-    anchored_settings = replace(settings, cache_path=cache, llm_model="deepseek-v4.1-flash",
-                                llm_temperature=0.0, llm_json_mode=True, llm_reasoning_effort="none")
+    anchored_settings = replace(settings, cache_path=cache)
     anchored_settings.require(llm=True)
     client = APIClient(anchored_settings)
     info = {"models": {"llm": anchored_settings.llm_identity(), "anchored_llm": anchored_settings.llm_identity()},
@@ -287,15 +298,30 @@ def run(dataset, args, output, methods):
            "bm25": {"k1": 1.2, "b": 0.75}, "hybrid": {"rrf_constant": 60, "equal_weights": True},
            "candidate_pool": {"sparsecl": "IndexHNSWFlat", "M": 64, "efSearch": INITIAL_RETRIEVAL_DEPTH},
            "code_sha256": {p.name: sha256_file(p) for p in sorted(Path(__file__).parent.glob("*.py"))}}
-    with_anchored = bool(set(ANCHORED_METHODS).intersection(methods))
+    with_anchored = bool(set(GRAPH_METHODS).intersection(methods))
     if {LEGACY_METHOD, ABLATION}.intersection(methods):
         cfg["probe_prompt_sha256"] = fingerprint(ONLINE_ZERO_SHOT_BIPOLAR_PROMPT)
     if with_anchored:
         cfg["anchored_prompt_sha256"] = ANCHORED_PROMPT_SHA256
-        cfg["graph"] = {"k": getattr(args, "graph_k", 5), "top_seeds": getattr(args, "graph_seeds", 5),
-                        "alpha": getattr(args, "graph_alpha", 0.2), "beta": getattr(args, "graph_beta", 0.3)}
         cfg["probe_workers"] = getattr(args, "probe_workers", 4)
         cfg["anchor_encoded"] = False
+    if set(ANCHORED_METHODS).intersection(methods):
+        cfg["graph"] = {"k": getattr(args, "graph_k", 5), "top_seeds": getattr(args, "graph_seeds", 5),
+                        "alpha": getattr(args, "graph_alpha", 0.2), "beta": getattr(args, "graph_beta", 0.3)}
+    if STATE_CONTRAST_METHOD in methods:
+        cfg["state_contrast_graph"] = {
+            "initial_score": "double_centered_four_probe_arithmetic_mean_shifted_by_scene_minimum",
+            "state_contrast": "max_zero_of_double_centered_new_state_minus_probe_mean_score",
+            "probe_mean_renormalized": False,
+            "centered_vectors_renormalized": False,
+            "graph_k": STATE_CONTRAST_K,
+            "edge_threshold": f"non_diagonal_cosine_mean_plus_{STATE_CONTRAST_EDGE_SIGMA:g}_population_std",
+            "edge_weight": "positive_excess_then_arithmetic_symmetrization",
+            "row_normalized": False,
+            "beta": STATE_CONTRAST_BETA,
+            "lambda": STATE_CONTRAST_LAMBDA,
+            "solver": "exact_dense_linear_solve_all_candidates",
+        }
     if set(methods) != {"bm25"} and args.embedding_backend == "bge":
         cfg["model_lock_sha256"] = sha256_file(Path(__file__).with_name("model_lock.json"))
     if any(name.startswith("sparsecl_") for name in methods):

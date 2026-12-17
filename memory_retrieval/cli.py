@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .config import PROJECT_ROOT
-from .bipolar_graph import ANCHORED_METHODS
+from .bipolar_graph import GRAPH_METHODS
 from .data import read_jsonl
 from .dataset import load_dataset
 from .encoders import MODEL_ROOT
@@ -40,7 +40,7 @@ def run_cli(argv=None, *, default_methods=(MAIN_METHOD,)):
             stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True, help="输入数据集或单个 STALE 场景目录")
-    parser.add_argument("--arms", nargs="+", choices=(*BASELINES, *ANCHORED_METHODS, LEGACY_METHOD, ABLATION, "all"),
+    parser.add_argument("--arms", nargs="+", choices=(*BASELINES, *GRAPH_METHODS, LEGACY_METHOD, ABLATION, "all"),
                         default=default_methods, help=f"默认 {' '.join(default_methods)}。all 运行主方法和六个基线")
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--scenario-ids", nargs="+", metavar="ID")
@@ -87,7 +87,7 @@ def run_cli(argv=None, *, default_methods=(MAIN_METHOD,)):
     methods = tuple(dict.fromkeys(methods))
     if args.embedding_backend == "api" and any(name.startswith("sparsecl_") for name in methods):
         parser.error("SparseCL 的初召回需要冻结 BGE，请使用 --embedding-backend bge")
-    if args.embedding_backend == "api" and set(ANCHORED_METHODS).intersection(methods):
+    if args.embedding_backend == "api" and set(GRAPH_METHODS).intersection(methods):
         parser.error("锚定图扩散方法需要冻结 BGE，请使用 --embedding-backend bge")
     scenario_ids, query_ids = split_ids(args.scenario_ids), split_ids(args.query_ids)
     if scenario_ids == [] or query_ids == []:

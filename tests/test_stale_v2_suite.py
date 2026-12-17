@@ -14,7 +14,7 @@ pytest.importorskip("pytrec_eval")
 pytest.importorskip("fcntl")
 pytest.importorskip("faiss")
 
-from memory_retrieval import api
+from memory_retrieval import api, encoders
 from memory_retrieval.data import Memory, canonical_json, fingerprint, write_json, write_jsonl
 from memory_retrieval.dataset import load_dataset
 from scripts import run_stale_v2_suite as runner
@@ -71,6 +71,17 @@ def cache_response(path, request, response):
 @pytest.fixture
 def fixture_factory(tmp_path, monkeypatch):
     created = []
+    activate = runner.activate_historical_implementation
+
+    def activate_with_test_encoders(implementation):
+        assert implementation.source == "current"
+        with monkeypatch.context() as binding:
+            binding.setattr(encoders, "FrozenEncoder", runner.FrozenEncoder)
+            binding.setattr(encoders, "verify_assets", runner.verify_assets)
+            activate(implementation)
+
+    monkeypatch.setattr(runner, "ACTIVE_HISTORICAL_IMPLEMENTATION", None)
+    monkeypatch.setattr(runner, "activate_historical_implementation", activate_with_test_encoders)
 
     def build(count=6, reused=2, *, new_gateway=False, request_model=None, response_model=runner.rewrite_script.MODEL):
         base = tmp_path / f"fixture-{len(created)}"

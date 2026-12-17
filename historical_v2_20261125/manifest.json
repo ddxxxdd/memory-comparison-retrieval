@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "source": "STALE V2 historical package recorded by the 2026-11-25 protocols",
+  "package_sha256": {
+    "__init__.py": "141fb240dd46e60cc5a433f38b26fea495bf86e19fbf38a14c41ba9fd4bf1edc",
+    "__main__.py": "3129adff95e0f38b87ab34cddfc27082c7892bcaec267ff5d40f160fdf55b44a",
+    "api.py": "7f04eb1ad975e4f5675c3c3c3248f77373fe0723f855319d1235db05e13e1082",
+    "baselines.py": "f6b9cd5644f7fd878fad313ac772eed41b9c094b1ae5e9cb83bc5b393f21ae93",
+    "bipolar_graph.py": "dd81eaaa5a1c5cf856e9095a1980872c46daa538f5055fb685b78923eaf1e200",
+    "cli.py": "24a8ddc1feec489f80aec01524e3db01f2c7f85aba33ef9c9e62bbbff1f321a8",
+    "config.py": "ce7a3f641bdb8b017922209191fc9029c7ea00f0291d288046709f7a4b83205c",
+    "data.py": "9b086589571781f065085b43220fafc2d05f97c67608d1cb01a97658e19b158f",
+    "dataset.py": "50a90ca9b6c62852db90221e3a8c950859dc6303afe59fc4acb2f279cb1f3133",
+    "encoders.py": "ae8439b01d41fc3c52cb5e4161e083680033254f9df6ba2030eef4dba866a874",
+    "evaluation.py": "84c6b799c81569337dbb8fa0827fe539500b6a2cd291810bb15603cce4357139",
+    "experiment.py": "de3e4e618e572c36fe3abdb404674d3f393a1c36a2799d9252471ddf3a3dfe2a",
+    "model_lock.json": "2918470d96266dc1d4e05acf305cf4bc45072f472a1bec350236a095d2e4527f",
+    "ocsp.py": "05f2fa72d03af61511a14084f0d84ad33c1658402ca4a9fa3c1765cde382cd30",
+    "sparsecl.py": "42ab7213df59ec58a4f07ce4fe8f72ba10476021334286ed4fc104b26403140b"
+  }
+}

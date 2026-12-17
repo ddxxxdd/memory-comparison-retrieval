@@ -90,7 +90,9 @@ def test_invalid_diffusion_parameters_fail(kwargs):
 
 def test_four_concurrent_requests_replay_sqlite_cache_without_network(tmp_path, monkeypatch):
     client = APIClient(Settings(llm_base_url="https://example.test/v1", llm_api_key="test-key",
-                                llm_model="deepseek-v4.1-flash", cache_path=tmp_path / "probe_cache.sqlite3"))
+                                llm_model="user-configured-model", llm_temperature=0.4,
+                                llm_json_mode=False, llm_reasoning_effort="low",
+                                cache_path=tmp_path / "probe_cache.sqlite3"))
     barrier = threading.Barrier(4, timeout=10)
     requests = []
 
@@ -109,8 +111,9 @@ def test_four_concurrent_requests_replay_sqlite_cache_without_network(tmp_path, 
     assert audit["probe_query_cosine_gt_085"] is None
     assert all("new_state_anchor" not in record for record in records)
     for body in requests:
-        assert body["temperature"] == 0 and body["reasoning_effort"] == "none"
-        assert body["response_format"] == {"type": "json_object"}
+        assert body["model"] == "user-configured-model"
+        assert body["temperature"] == 0.4 and body["reasoning_effort"] == "low"
+        assert "response_format" not in body
         assert body["messages"][0]["content"] == ANCHORED_FOUR_DIM_PROMPT
         assert set(json.loads(body["messages"][1]["content"])) == {"query"}
         assert "secret-gold" not in json.dumps(body)
@@ -226,7 +229,7 @@ def test_new_and_legacy_arms_run_together_with_shared_encoder_and_overlap(tmp_pa
     saved_probes = json.loads((output / "anchored_probes.json").read_text(encoding="utf-8"))
     assert all("new_state_anchor" not in record and len(record["violation_probes"]) == 4 for record in saved_probes)
     assert len(requests) == 4
-    assert {r["model"] for r in requests} == {"legacy-model", "deepseek-v4.1-flash"}
+    assert {r["model"] for r in requests} == {"legacy-model"}
     report = json.loads((output / "report.json").read_text(encoding="utf-8"))
     assert set(report["arms"]) == set(arms)
     assert set(report["groups"]) == {"all", "T1", "T2"}
