@@ -26,7 +26,6 @@ def test_each_ablation_changes_only_its_component():
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     bank, query, probes, rewrites = vectors[:9], vectors[9], vectors[10:14], vectors[14:]
     weights = np.diag(np.linspace(0.1, 0.8, 8), 1)
-    weights = weights + weights.T
     laplacian = np.diag(weights.sum(axis=1)) - weights
     scores = ablation.score_ablations(query, probes, rewrites, bank, weights)
     assert set(scores) == {ablation.GENERIC, ablation.NO_CENTER, ablation.NO_CONTRAST, ablation.NO_GRAPH}

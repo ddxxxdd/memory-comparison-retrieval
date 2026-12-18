@@ -316,7 +316,7 @@ def run(dataset, args, output, methods):
             "centered_vectors_renormalized": False,
             "graph_k": STATE_CONTRAST_K,
             "edge_threshold": f"non_diagonal_cosine_mean_plus_{STATE_CONTRAST_EDGE_SIGMA:g}_population_std",
-            "edge_weight": "positive_excess_then_arithmetic_symmetrization",
+            "edge_weight": "directed_positive_excess_no_symmetrization",
             "row_normalized": False,
             "beta": STATE_CONTRAST_BETA,
             "lambda": STATE_CONTRAST_LAMBDA,

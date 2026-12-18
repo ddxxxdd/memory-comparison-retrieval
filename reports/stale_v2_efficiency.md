@@ -2,7 +2,7 @@
 
 入口：[run_stale_v2_efficiency.py](../scripts/run_stale_v2_efficiency.py)。本入口只比较运行时间，不新增效果评测、训练或方法变体。
 
-**状态：已完成。** 2026-12-01 完成 8 方法 × 60 场景，共 480 份计时；进程墙钟为 6,699.819 秒（111.66 分钟）。[原始汇总报告](../reports/stale_v2_60scene_efficiency.md) · [机器可读计时](../reports/stale_v2_60scene_efficiency.json) · [最新效率综合报告](../reports/stale_v2_method_efficiency_summary.zh.md)
+**状态：已完成。** 2026-12-01 完成 8 方法 × 60 场景，共 480 份计时；进程墙钟为 6,699.819 秒（111.66 分钟）。[原始汇总报告](stale_v2_60scene_efficiency.md) · [机器可读计时](stale_v2_60scene_efficiency.json) · [最新效率综合报告](stale_v2_method_efficiency_summary.zh.md)
 
 本脚本测量的是当时的**四维探针＋一步正扩散两步法**，不含后来增加的旧库中心性校准。它不是最新三步法端到端时间的执行入口；三步法已有的缓存检索计时另列，不能混用版本。
 

@@ -27,6 +27,7 @@ import numpy as np
 from memory_retrieval.data import Memory, sha256_file, write_json, write_jsonl
 from memory_retrieval.dataset import Dataset
 from memory_retrieval.experiment import ranked_row
+from scripts import historical_v2_compat
 from scripts import run_stale_v2_dev_30scene_error_taxonomy as frozen
 from scripts import run_stale_v2_frozen_bank_centrality_eval as corpus_checks
 from scripts.run_stale_v2_dev_facet_coverage import load_inputs
@@ -39,8 +40,8 @@ EXPERIMENTS = frozen.EXPERIMENTS
 SOURCE = frozen.SOURCE
 SELECTION = frozen.DEV_SELECTION
 LOCKED_TEST_PATH = EXPERIMENTS / LOCKED_TEST
-OUTPUT = EXPERIMENTS / "stale-v2-dev30-mean-state-propagation-20261214"
-REPORT = ROOT / "reports/stale_v2_dev30_mean_state_propagation.md"
+OUTPUT = EXPERIMENTS / "stale-v2-dev30-mean-state-propagation-directed-20261218"
+REPORT = ROOT / "reports/stale_v2_dev30_mean_state_propagation_directed.md"
 K, BETA, LAMBDA = 5, 2.0, 2.5
 ROUNDS = (1, 2, 3)
 NO_GRAPH, EXACT = "no_graph", "exact_solution"
@@ -75,8 +76,8 @@ def graph_weights(bank, memory_ids):
         order = np.lexsort((identifiers, -row))
         neighbors = order[order != index][:min(K, count - 1)]
         directed[index, neighbors] = np.maximum(0.0, row[neighbors] - threshold)
-    weights = 0.5 * (directed + directed.T)
-    return weights, threshold
+    np.fill_diagonal(directed, 0.0)
+    return directed, threshold
 
 
 def propagation_scores(initial, penalty_difference, weights):
@@ -84,8 +85,8 @@ def propagation_scores(initial, penalty_difference, weights):
             and weights.shape == (len(initial), len(initial)) and np.isfinite(weights).all()
             and np.isfinite(initial).all() and np.isfinite(penalty_difference).all()
             and np.all(initial >= 0) and np.all(penalty_difference >= 0) and np.all(weights >= 0)
-            and np.array_equal(weights, weights.T) and not np.any(np.diag(weights)),
-            "Invalid nonnegative source, penalty or symmetric graph")
+            and not np.any(np.diag(weights)),
+            "Invalid nonnegative source, penalty or directed graph")
     started = time.perf_counter()
     degree = weights.sum(axis=1)
     denominator = 1.0 + BETA * penalty_difference + LAMBDA * degree
@@ -130,7 +131,7 @@ def score_variants(bank, query, probes, memory_ids):
     penalty_difference = np.maximum(0.0, new_state_score - old_state_score)
     state_seconds = time.perf_counter() - started
     scores, timings, residuals = propagation_scores(initial, penalty_difference, weights)
-    return scores, {"threshold": threshold, "edges": int(np.count_nonzero(np.triu(weights, 1))),
+    return scores, {"threshold": threshold, "edges": int(np.count_nonzero(weights)),
                     "initial_min": float(initial.min()), "initial_max": float(initial.max()),
                     "positive_penalty_count": int(np.count_nonzero(penalty_difference)),
                     "fixed_point_residual_inf": residuals,
@@ -174,9 +175,9 @@ def top10_changes(dataset, rankings):
 
 
 def build_report(summary):
-    lines = ["# STALE V2 Dev 30：固定传播轮数对照", "",
+    lines = ["# STALE V2 Dev 30：固定传播轮数对照（有向强关联图）", "",
              "只使用锁定 Dev 30 场景及其已保存探针、BGE 向量。固定比较不传播、传播 1/2/3 次与图方程精确解；扩增库和纯原生库分开统计。无 API 调用、无编码器加载或推理。",
-             "固定设置：线性双中心化，初分和新旧对照均使用四探针算术平均；β=2、λ=2.5、旧库非自身 Top-5 图，边阈值为非对角余弦均值加 2 倍总体标准差。固定轮数从初分 u 开始，每轮只更新邻居得分，并始终使用同一个 u。", ""]
+             "固定设置：线性双中心化，初分和新旧对照均使用四探针算术平均；β=2、λ=2.5、旧库有向非自身 Top-5 强关联图（不做对称化），边阈值为非对角余弦均值加 2 倍总体标准差。固定轮数从初分 u 开始，每轮只更新邻居得分，并始终使用同一个 u。", ""]
     for corpus in CORPORA:
         lines.extend([f"## {'扩增库' if corpus == 'augmented' else '纯原生库'}", ""])
         for scope in ("Overall", "T1", "T2"):
@@ -224,7 +225,7 @@ def load_dev_inputs():
         SOURCE, SELECTION, LOCKED_TEST_PATH)
     require(len(selected) == 30 and {query["source_ref"]["type"] for query, _ in selected.values()} == {"T1", "T2"},
             "Expected exactly the locked 30 Dev scenes")
-    corpus_checks.suite.verify_files(ROOT / "memory_retrieval", protocol["package_sha256"])
+    historical_v2_compat.select_implementation(protocol["package_sha256"], ROOT / "memory_retrieval").verify()
     manifest = json.loads(frozen.checked_bytes(corpus_checks.suite.DATA / "manifest.json", protocol["manifest_sha256"]))
     base_hashes = manifest["base_files_sha256"]
     fields = (("queries", "scenario_id", "source_ref", selected.keys()),
@@ -334,7 +335,7 @@ def run(output):
     (output / "report.zh.md").write_text(build_report(summary), encoding="utf-8")
     (output / "runner.py").write_bytes(Path(__file__).read_bytes())
     corpus_checks.suite.verify_files(SOURCE, source_hashes)
-    corpus_checks.suite.verify_files(ROOT / "memory_retrieval", protocol["package_sha256"])
+    historical_v2_compat.select_implementation(protocol["package_sha256"], ROOT / "memory_retrieval").verify()
     write_json(output / "completion.json", {"status": "complete", "scope": summary["scope"],
                 "sha256": {path.relative_to(output).as_posix(): sha256_file(path)
                            for path in sorted(output.rglob("*")) if path.is_file()}})

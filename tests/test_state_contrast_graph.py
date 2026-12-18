@@ -11,12 +11,19 @@ def documents(count):
     return [Memory(f"memory-{index:02d}", "text", "test") for index in range(count)]
 
 
-def test_graph_matches_thresholded_topk_symmetrization():
+def test_graph_matches_directed_thresholded_topk():
     generator = np.random.default_rng(20261214)
     bank = generator.normal(size=(36, 24))
     bank /= np.linalg.norm(bank, axis=1, keepdims=True)
-    bank[1] = bank[0] + 0.01 * bank[1]
-    bank[1] /= np.linalg.norm(bank[1])
+    # Build a dense 6-node cluster (0..5) and one satellite (6) so node 6 ranks
+    # node 0 first while node 0's Top-5 is filled by nodes 1..5 (one-way edge 6 -> 0).
+    axis = bank[6] - (bank[6] @ bank[0]) * bank[0]
+    axis /= np.linalg.norm(axis)
+    for index in range(1, 6):
+        bank[index] = bank[0] - 0.02 * axis + 0.005 * bank[index]
+        bank[index] /= np.linalg.norm(bank[index])
+    bank[6] = bank[0] + 0.15 * axis
+    bank[6] /= np.linalg.norm(bank[6])
     docs = documents(len(bank))
     original = bank.copy()
 
@@ -25,18 +32,18 @@ def test_graph_matches_thresholded_topk_symmetrization():
     similarities = bank @ bank.T
     off_diagonal = similarities[~np.eye(len(bank), dtype=bool)]
     threshold = off_diagonal.mean() + STATE_CONTRAST_EDGE_SIGMA * off_diagonal.std()
-    directed = np.zeros_like(similarities)
+    expected = np.zeros_like(similarities)
     for index, row in enumerate(similarities):
         neighbors = [candidate for candidate in rank(row, docs) if candidate != index][:STATE_CONTRAST_K]
-        directed[index, neighbors] = np.maximum(0.0, row[neighbors] - threshold)
-    expected = 0.5 * (directed + directed.T)
+        expected[index, neighbors] = np.maximum(0.0, row[neighbors] - threshold)
     np.fill_diagonal(expected, 0.0)
 
     np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-14)
     np.testing.assert_array_equal(bank, original)
-    np.testing.assert_array_equal(actual, actual.T)
     assert np.all(actual >= 0)
-    assert np.any(actual > 0)
+    assert np.all(np.diag(actual) == 0)
+    assert actual[6, 0] > 0 and actual[0, 6] == 0
+    assert not np.array_equal(actual, actual.T)
 
 
 def test_scores_are_the_exact_all_candidate_linear_solution():

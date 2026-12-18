@@ -41,8 +41,8 @@ SOURCE_HASHES = {
     "protocol.json": "9335d5091991d86b8d36239c6e62d63baf261d0ad6e8ed7e751ad953afb1416a",
     "main/completion.json": "9b58779fc8bc24713064cfe9fe003556710fd9bb21692ba24d46a7493e98bc7a",
 }
-OUTPUT = cache.EXPERIMENTS / "stale-v2-400scene-state-contrast-eval"
-REPORT = ROOT / "reports/stale_v2_400scene_state_contrast_eval.md"
+OUTPUT = cache.EXPERIMENTS / "stale-v2-400scene-state-contrast-eval-directed-20261218"
+REPORT = ROOT / "reports/stale_v2_400scene_state_contrast_eval_directed.md"
 TYPES = {"T1": 200, "T2": 200}
 CORPORA = {"augmented": (107708, 2218), "native": (103613, 400)}
 PARAMETERS = {"beta": 2.0, "lambda": 2.5, "graph_k": 5, "edge_sigma": 2.0}
@@ -116,9 +116,9 @@ def method_parameters():
 
 
 def markdown(summary):
-    lines = ["# STALE V2 全量 400 场景：完整状态对照方法", "",
+    lines = ["# STALE V2 全量 400 场景：完整状态对照方法（有向强关联图）", "",
              "复用历史 DeepSeek 四探针及冻结 BGE 向量。两库独立建图、评分。全量结果包含 Dev30。",
-             "采用双中心化四探针均值初分、状态对照惩罚和强关联图联立求解。β=2，λ=2.5，"
+             "采用双中心化四探针均值初分、状态对照惩罚和有向强关联图联立求解（不做对称化）。β=2，λ=2.5，"
              "非自身 Top-5，边阈值为非对角余弦均值加两倍总体标准差。",
              "召回率按金标数微平均，NDCG@10 按查询平均，经 pytrec_eval 复核。"
              "本次 API 调用、模型加载和推理均为 0。", ""]

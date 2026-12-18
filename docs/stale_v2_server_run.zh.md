@@ -97,4 +97,4 @@ cd /home/dzp/paper/memory-comparison-retrieval
 # 只恢复上一次准备完成的目录时，使用同一明确路径并加 --resume。
 ```
 
-历史 60 场景复测脚本会另行发布一份运行摘要。论文使用的 400 场景排名和统计底稿可以直接在服务器离线复核。[全量结果复核说明](stale_v2_suite.md) · [评测口径](evaluation_protocol.zh.md)
+历史 60 场景复测脚本会另行发布一份运行摘要。论文使用的 400 场景排名和统计底稿可以直接在服务器离线复核。[全量结果复核说明](../reports/stale_v2_suite.md) · [评测口径](evaluation_protocol.zh.md)

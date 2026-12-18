@@ -1,6 +1,6 @@
 # STALE V2 全量实验的结果与复核
 
-论文用同一批 400 个场景，每个场景在自己的旧记忆库中检索。表 1 比较主方法和七个基线配置，表 2 包含完整方法、去图扩散和替换探针三行。论文数值取自服务器保存的冻结排名。[正文两张表](../reports/stale_v2_paper_results.zh.md) · [指标和统计口径](evaluation_protocol.zh.md)
+论文用同一批 400 个场景，每个场景在自己的旧记忆库中检索。表 1 比较主方法和七个基线配置，表 2 包含完整方法、去图扩散和替换探针三行。论文数值取自服务器保存的冻结排名。[正文两张表](stale_v2_paper_results.zh.md) · [指标和统计口径](../docs/evaluation_protocol.zh.md)
 
 ## 结果在哪里
 
@@ -22,4 +22,4 @@
 .venv/bin/python -B scripts/summarize_stale_v2_paper_evidence.py --check
 ```
 
-统计底稿还使用历史 60 场景排名和向量、自由四探针排名，以及 `stale-v2-frozen-residual-graph-eval/summary.json` 中的 Dev 场景 ID。对应输入按原路径保留，便于按同一份清单复核。旧网关记录保有各自的协议和来源。[冻结统计底稿](../reports/stale_v2_paper_evidence.zh.md)
+统计底稿还使用历史 60 场景排名和向量、自由四探针排名，以及 `stale-v2-frozen-residual-graph-eval/summary.json` 中的 Dev 场景 ID。对应输入按原路径保留，便于按同一份清单复核。旧网关记录保有各自的协议和来源。[冻结统计底稿](stale_v2_paper_evidence.zh.md)

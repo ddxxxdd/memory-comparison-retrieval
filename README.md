@@ -19,7 +19,7 @@
 | 各方法分步骤时间、在线与建库成本 | [效率综合报告](reports/stale_v2_method_efficiency_summary.zh.md) |
 | 历史两步法逐场景统计与来源 | [实验统计底稿](reports/stale_v2_paper_evidence.zh.md) |
 | 三份 JSONL 的字段、分场景旧库与金标 | [STALE 构建规范](docs/stale_dataset_construction.zh.md) · [服务器构建与验收](docs/stale_v2_server_run.zh.md) |
-| 全量排名的运行目录与复核命令 | [400 场景实验说明](docs/stale_v2_suite.md) |
+| 全量排名的运行目录与复核命令 | [400 场景实验说明](reports/stale_v2_suite.md) |
 | 历史设计 | [含负向压制的旧版方法](docs/anchored_bipolar_diffusion_method_summary.md) |
 
 服务器保存完整 STALE V2 扩增库和论文排名。本地可阅读方法文档、效果与效率总览及统计底稿。每条 `queries.jsonl` 查询通过 `scenario_id` 选择自己的旧库，通过 `query_id` 对应 `gold.jsonl`。V2 共 400 个官方目标和 1,818 个合成目标。

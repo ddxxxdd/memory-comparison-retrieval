@@ -2,7 +2,7 @@
 
 整理日期：2026-12-04。本文只汇总已有测量，不运行新实验。**目前有完整的历史两步法 60 场景端到端对比，也有最新三步法的缓存检索计时；尚无三步法按同一 60 场景协议重测的端到端结果。** 不能把旧两步法的 16.898 秒直接标成最新三步法完整耗时。
 
-[当前算法](../docs/conflict_probes_positive_diffusion_method.zh.md) · [效果实验总览](stale_v2_paper_results.zh.md) · [60 场景执行口径](../docs/stale_v2_efficiency.md)
+[当前算法](../docs/conflict_probes_positive_diffusion_method.zh.md) · [效果实验总览](stale_v2_paper_results.zh.md) · [60 场景执行口径](stale_v2_efficiency.md)
 
 ## 1. 时间含义与测量条件
 

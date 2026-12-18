@@ -517,7 +517,7 @@ def run(output, report_path, args, settings, environment_check):
                                "full_reference_max_abs_error": arm_audit["full_reference_max_abs_error"],
                                "full_reference_rank_order_identical": arm_audit["full_reference_rank_order_identical"],
                                "ranking_seconds": {arm: ranking_wall[corpus][arm][-1] for arm in ARMS},
-                               "graph_edges": int(np.count_nonzero(np.triu(weights, 1)))})
+                               "graph_edges": int(np.count_nonzero(weights))})
 
         corpora = {}
         for corpus in CORPORA:

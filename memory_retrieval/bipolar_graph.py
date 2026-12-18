@@ -202,7 +202,7 @@ def _as_unit_matrix(values, name, *, allow_empty=False):
 
 
 def build_state_contrast_graph(bank, docs):
-    """Build the symmetric, thresholded Top-k graph on original unit vectors."""
+    """Build the directed, thresholded Top-k graph on original unit vectors."""
     bank = _as_unit_matrix(bank, "bank", allow_empty=True)
     count = len(bank)
     if count != len(docs):
@@ -219,13 +219,12 @@ def build_state_contrast_graph(bank, docs):
     for index, row in enumerate(similarities):
         neighbors = [candidate for candidate in rank(row, docs) if candidate != index][:STATE_CONTRAST_K]
         directed[index, neighbors] = np.maximum(0.0, row[neighbors] - threshold)
-    weights = 0.5 * (directed + directed.T)
-    np.fill_diagonal(weights, 0.0)
-    return weights
+    np.fill_diagonal(directed, 0.0)
+    return directed
 
 
 def compute_state_contrast_scores(q_vec, viol_vecs, bank, weights):
-    """Solve the frozen double-centered state-contrast graph equation exactly."""
+    """Solve the frozen double-centered state-contrast directed graph equation exactly."""
     bank = _as_unit_matrix(bank, "bank")
     query = np.asarray(q_vec, dtype=np.float64)
     probes = _as_unit_matrix(viol_vecs, "viol_vecs")
@@ -237,9 +236,8 @@ def compute_state_contrast_scores(q_vec, viol_vecs, bank, weights):
     if probes.shape != (4, dimension):
         raise ValueError("viol_vecs must contain exactly four unit vectors matching bank dimensions")
     if (weights.shape != (count, count) or not np.isfinite(weights).all()
-            or np.any(weights < 0) or not np.allclose(weights, weights.T, atol=1e-12, rtol=0)
-            or np.any(np.diag(weights) != 0)):
-        raise ValueError("weights must be a finite symmetric nonnegative graph with a zero diagonal")
+            or np.any(weights < 0) or np.any(np.diag(weights) != 0)):
+        raise ValueError("weights must be a finite nonnegative graph with a zero diagonal")
 
     bank_mean = bank.mean(axis=0)
     centered_bank = bank - bank_mean

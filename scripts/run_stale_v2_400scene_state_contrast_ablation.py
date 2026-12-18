@@ -37,9 +37,9 @@ from scripts import run_stale_v2_suite as suite
 
 
 cache, require = full.cache, full.require
-OUTPUT = cache.EXPERIMENTS / "stale-v2-400scene-state-contrast-ablation"
-REPORT = ROOT / "reports/stale_v2_400scene_state_contrast_ablation.md"
-FULL_COMPLETION = "5a77960b6b2aaf7978c7e9f5d6058650c97c951dd5fc7335eb775c281d6350b8"
+OUTPUT = cache.EXPERIMENTS / "stale-v2-400scene-state-contrast-ablation-directed-20261218"
+REPORT = ROOT / "reports/stale_v2_400scene_state_contrast_ablation_directed.md"
+FULL_COMPLETION = "39fec08126a8d7f55b40bb1ce5a8177c6fd5dc49b9d26b55fa5317d5e3d1b6e8"
 GENERIC_COMPLETION = "4cca3a8a6afd2d0c743bc8078319c69dad16bbd0441e62ddf670f8137f88b276"
 FULL = full.METHOD
 GENERIC = "generic_four_rewrites"
@@ -161,13 +161,13 @@ def metrics(values):
 
 
 def markdown(summary):
-    lines = ["# STALE V2 全量模块消融", "",
+    lines = ["# STALE V2 全量模块消融（有向强关联图）", "",
              f"扩增库 {summary['scenario_count']} 个场景、{summary['gold_pairs']} 个金标，含 Dev30。"
              "比较各模块对检索的影响。召回率按金标微平均，NDCG@10 按查询平均，均经 pytrec_eval 复核。",
              "完整方法复用已完成排名。消融复用同源 DeepSeek 文本与 BGE 向量，不新增 API 调用、模型加载或推理。",
              "探针替换使用历史通用冲突改写的前四条，同时用于初分与状态对照，不是取消生成。"
              "去双中心化时，新旧状态均使用未中心化的单位向量点积。"
-             "去惩罚只置零对照项，去图只置零图项。其余保持 β=2、λ=2.5、k=5、边阈值系数 2。",
+             "去惩罚只置零对照项，去图只置零图项。其余保持 β=2、λ=2.5、有向非自身 Top-5（不做对称化）、边阈值系数 2。",
              "", "| 方法 | R@3 | R@5 | R@10 | NDCG@10 |", "|---|---:|---:|---:|---:|"]
     for arm, label in LABELS.items():
         values = summary["metrics"][arm]
