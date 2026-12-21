@@ -1,6 +1,6 @@
 # 写入时记忆冲突检索的评测口径
 
-每个 STALE V2 场景有一次新记忆写入。所有方法对该场景写入前的同一旧库排序，返回前十条。金标仅用于事后评估，官方目标与合成目标分开统计。[数据构建](stale_dataset_construction.zh.md) · [方法说明](conflict_probes_positive_diffusion_method.zh.md) · [实验总览](../reports/stale_v2_paper_results.zh.md)
+每个 STALE V2 场景有一次新记忆写入。所有方法对该场景写入前的同一旧库排序，按评测截断位（如前 3/5/10 条）统计指标。金标仅用于事后评估，官方目标与合成目标分开统计。[数据构建](stale_dataset_construction.zh.md) · [现行方法说明](state_contrast_mean_probes_method.zh.md) · [现行 400 场景评测](../reports/stale_v2_400scene_state_contrast_eval_directed.md) · [历史三步法总览](../reports/stale_v2_paper_results.zh.md)
 
 ## 1. 范围与分母
 
@@ -32,19 +32,21 @@
 
 ## 3. 对照与版本
 
-最新三步法为 global_centrality_g10_post：四维探针最大余弦初分，$\gamma=1$ 中心性校准，按校准分选 Top-5 并将非正种子分置零，原图一步正扩散。固定 $k=5$、top_seeds=5、$\alpha=0.2$，不含显式负向扣分。
+**现行定稿方法为 `state_contrast_graph`**（详述见[现行方法说明](state_contrast_mean_probes_method.zh.md)）：一次 LLM 请求生成四维正面旧状态探针，冻结 BGE 在写入前旧库均值上做线性双中心化匹配（四探针算术平均，不重新归一化），计算新旧状态对照差值 $d_i = \max(0, a_i - s_i)$，再于未中心化原始余弦构建的有向非自身 Top-5 超额强关联图（阈值 $\tau = \text{mean} + 2.0\text{std}$，不做对称化与行归一化）上联立求解吸收随机游走方程 $(I + 2.5 L_{\text{dir}} + 2.0\operatorname{diag}(d))f = u$。
 
-同批探针、向量与图上有四个关键配置：仅探针；历史两步法 anchored_pos_diffusion；校准但不扩散的 global_centrality_g10_pre；校准后扩散的 global_centrality_g10_post。原两步法保留历史种子定义，校准变体具有非正种子截断，报告按实际实现解释差异。
+现行方法已完成同源 DeepSeek 文本、冻结 BGE 向量上的 400 场景扩增库与纯原生库全量评测（[400 场景全量评测](../reports/stale_v2_400scene_state_contrast_eval_directed.md)）、400 场景扩增库单模块消融（完整方法、替换为历史通用冲突四改写、去掉双中心化、去掉状态对照惩罚、去掉强关联图传播，见[400 场景模块消融](../reports/stale_v2_400scene_state_contrast_ablation_directed.md)）以及 Dev 30 固定传播轮数对照（[Dev 30 轮数对照](../reports/stale_v2_dev30_mean_state_propagation_directed.md)）。
 
-BM25、Dense、Hybrid、SparseCL 三检查点及通用冲突四改写使用既有完整排名。通用四改写与四维探针使用同一历史请求配置，但提示词全文不同。因此“通用改写＋图”对“两步法”衡量的是生成策略整体差异，**不是只删除四角度定义的严格单变量消融**；更不能用它直接声称隔离了三步法某一个模块。
+**历史对照版本**：历史三步法为 `global_centrality_g10_post`（四维探针最大余弦初分，$\gamma=1$ 中心性校准，按校准分选 Top-5 并将非正种子分置零，原图一步正扩散；固定 $k=5$、top_seeds=5、$\alpha=0.2$，不含显式负向扣分）；历史两步法为 `anchored_pos_diffusion`（不含中心性校准与非正种子截断）。历史批次同源配置包含：仅探针、`anchored_pos_diffusion`、`global_centrality_g10_pre` 与 `global_centrality_g10_post`，相关结果均归档于历史报告中，不与现行定稿混用。
 
-另有已完成的自由四探针单变量消融：仅删除四角度分配及定义，其他提示词逐字保留，两组均仅探针检索。400 场景上指定角度相对自由生成的 R@10 与平均 NDCG 差值 Bootstrap 区间均包含零；不能将整个生成策略的收益归因于四角度分配本身。
+BM25、Dense、Hybrid、SparseCL 三检查点及通用冲突四改写使用既有完整排名。通用四改写与四维探针使用同一历史请求配置，但提示词全文不同。因此“通用改写替换”衡量的是生成策略整体差异，**不是只删除四角度定义的严格单变量消融**。
+
+另有已完成的自由四探针单变量消融：仅删除四角度分配及定义，其他提示词逐字保留，两组均仅探针检索。400 场景上指定角度相对自由生成的 R@10 与平均 NDCG 差值 Bootstrap 区间均包含零；不能将整个生成策略的收益单独归因于四角度分配本身。
 
 ## 4. 配对统计及解释边界
 
-中心性冻结复测的差值方向为“校准候选减历史正扩散”。Bootstrap 固定 seed=20261122、20,000 次，以场景为配对单元；Overall 在 T1/T2 内分别有放回抽样并保持组大小，组内结果单独重采样。每次重新计算 Micro Recall 差值，NDCG 和 D80 使用查询均值差，取 2.5% / 97.5% 分位作为 95% CI。
+已发布的历史中心性冻结复测（`global_centrality_g10_post` 对 `anchored_pos_diffusion`）与历史两步法统计底稿均采用如下配对口径：Bootstrap 固定 seed=20261122、20,000 次，以场景为配对单元；Overall 在 T1/T2 内分别有放回抽样并保持组大小，组内结果单独重采样。每次重新计算 Micro Recall 差值，NDCG 和 D80 使用查询均值差，取 2.5% / 97.5% 分位作为 95% CI。Wilcoxon 针对逐场景 NDCG 差值，使用双侧检验、Pratt 零差处理和正态近似。中心性报告列的是该批次的原始 p 值；早期[两步法统计底稿](../reports/stale_v2_paper_evidence.zh.md)另有自己比较族的 Holm 校正，不能移用为其他对比的校正结果。
 
-Wilcoxon 针对逐场景 NDCG 差值，使用双侧检验、Pratt 零差处理和正态近似。中心性报告列的是该批次的原始 p 值；早期[两步法统计底稿](../reports/stale_v2_paper_evidence.zh.md)另有自己比较族的 Holm 校正，不能移用为新对比的校正结果。
+**版本边界**：现行定稿 `state_contrast_graph` 尚未完成排除 Dev 30 的 370 场景统一基线对照表及对应配对 Bootstrap / Wilcoxon 检验，历史三步法与两步法的显著性区间不能直接移用给现行定稿。
 
 区间反映固定生成响应下的场景重采样不确定性，不覆盖多次 LLM 采样、换网关或跨数据源的不确定性。开发阶段比较过多个方案，不能把最终选中的方案描述为事前未选择的假设。结果只支持已测试的范围。
 
@@ -52,4 +54,4 @@ Wilcoxon 针对逐场景 NDCG 差值，使用双侧检验、Pratt 零差处理�
 
 效果复测共享已有响应、向量和图，避免改变输入；端到端效率测量则必须真实计入生成、编码和必要构图。历史 60 场景时间实验每个方法重新准备旧库，真实请求生成，单轮串行执行，不用缓存回放代替计时。
 
-这份 60 场景计时对应旧两步法。最新三步法的稀疏精确 / ANN 测量从已存向量和图起算，属于检索阶段延迟。两者不能相加冒充三步法端到端实测，也不能把一个批次的总墙钟当作单查询延迟。[效率综合报告](../reports/stale_v2_method_efficiency_summary.zh.md)
+该 60 场景端到端计时对应历史两步法；历史三步法的稀疏精确 / ANN 测量从已存向量和图起算，属于检索阶段延迟；现行定稿 `state_contrast_graph` 目前已有 Dev 30 离线后端计时（见[Dev 30 轮数对照](../reports/stale_v2_dev30_mean_state_propagation_directed.md)），尚未完成同协议端到端 60 场景实测。不同版本与不同计时口径不能相加或混用，也不能把一个批次的总墙钟当作单查询延迟。[效率综合报告](../reports/stale_v2_method_efficiency_summary.zh.md)
