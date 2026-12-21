@@ -247,7 +247,7 @@ $$c_i(x) = (v_i - \mu)^\top(x - \mu) = v_i^\top x - \bar S_i - \bar S_x + \bar S
 
 $$f_i = \frac{1 \cdot u_i + \beta d_i \cdot 0 + \lambda \sum_{j=1}^N E_{ij} f_j}{1 + \beta d_i + \lambda D_{\text{out}, ii}} = \frac{u_i + \lambda \sum_{j=1}^N E_{ij} f_j}{1 + \beta d_i + \lambda D_{\text{out}, ii}}.$$
 
-两边同乘分母并移项，写为线性方程组 $(I + \lambda L_{\text{dir}} + \beta\operatorname{diag}(d))f = u$。这直接说明了为什么初分、邻居支持和惩罚项必须耦合在同一个分式结构里：放弃记 $0$ 分在分子贡献为 $0$，但在分母增加了权重 $\beta d_i$，从而按比例压低前两项得分，而不是先传播再事后硬减。同时，由于每个节点分母里始终包含大于 $0$ 的自身权重 $1+\beta d_i \ge 1$，每一步都有正概率停下领取非负分或归零、不会无限循环，且初分 $u_i \ge 0$、边权 $E_{ij} \ge 0$，因此无论旧库有向图如何连边，联立方程都必有唯一、非负的平衡得分 $f_i \ge 0$。
+从上式可以直观看出惩罚项的作用方式：“放弃”这一去向得分为 $0$，在分子里不增加分值，只在分母里增加权重 $\beta d_i$，因此自然按比例把最终得分往下压，而不是在图传播后再事后硬减。
 
 #### 3. 迁移到本任务的特殊性与解决方法
 
