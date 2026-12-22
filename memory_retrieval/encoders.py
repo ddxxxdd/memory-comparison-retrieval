@@ -52,16 +52,51 @@ def token_audit(tokenizer, texts, max_length):
             'would_truncate': sum(n > max_length for n in lengths)}
 
 
-def encode(texts, tokenizer, model, batch_size, max_length, sparse, label):
+def validate_device_spec(device: str = "auto") -> str:
+    """Validate device selector without importing torch."""
+    if not isinstance(device, str):
+        raise ValueError(f"device must be a string, got {type(device).__name__}")
+    spec = device.strip().lower()
+    if spec in ("auto", "cpu", "cuda"):
+        return spec
+    if spec.startswith("cuda:") and spec[5:].isdigit():
+        return f"cuda:{int(spec[5:])}"
+    raise ValueError(f"Unsupported device {device!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'")
+
+
+def resolve_device(device: str = "auto") -> tuple[str, str | None]:
+    """Resolve device selector to (torch_device_str, gpu_name_or_none)."""
+    import torch
+
+    spec = validate_device_spec(device)
+    if spec == "cpu":
+        return "cpu", None
+    if spec == "auto":
+        if torch.cuda.is_available():
+            return "cuda:0", torch.cuda.get_device_name(0)
+        return "cpu", None
+    index = 0 if spec == "cuda" else int(spec[5:])
+    if not torch.cuda.is_available() or index >= torch.cuda.device_count():
+        raise RuntimeError(f"Requested CUDA device {spec!r} is unavailable")
+    return f"cuda:{index}", torch.cuda.get_device_name(index)
+
+
+def encode(texts, tokenizer, model, batch_size, max_length, sparse, label, *, device=None):
     import numpy as np
     import torch
     output = []
     model.eval()
+    target_device = device if device is not None else str(next(model.parameters()).device)
+    is_cuda = torch.device(target_device).type == "cuda"
+    if is_cuda:
+        torch.cuda.synchronize(target_device)
     started = time.perf_counter()
     with torch.no_grad():
         for start in range(0, len(texts), batch_size):
             inputs = tokenizer(texts[start:start + batch_size], max_length=max_length,
                                padding=True, truncation=True, return_tensors='pt')
+            if is_cuda:
+                inputs = {key: value.to(target_device) for key, value in inputs.items()}
             if sparse:
                 result = model(**inputs, return_dict=True, sent_emb=True)
                 vector = result.pooler_output
@@ -71,24 +106,28 @@ def encode(texts, tokenizer, model, batch_size, max_length, sparse, label):
             output.append(vector.float().cpu())
             if (start + batch_size) % 80 == 0:
                 print(f'{label}: {min(start + batch_size, len(texts))}/{len(texts)}', flush=True)
+    if is_cuda:
+        torch.cuda.synchronize(target_device)
+    elapsed = time.perf_counter() - started
     vectors = torch.cat(output)
     norms = torch.norm(vectors, dim=1, keepdim=True)
     assert bool((norms > 0).all())
     vectors = (vectors / norms).numpy().astype(np.float32, copy=False)
     assert vectors.shape == (len(texts), 768) and np.isfinite(vectors).all()
-    return vectors, time.perf_counter() - started
+    return vectors, elapsed
 
 
 class FrozenEncoder:
     """Keep one frozen model loaded while later probe text is being generated."""
 
-    def __init__(self, name, base):
+    def __init__(self, name, base, device="auto"):
         import torch
         from transformers import AutoConfig, AutoModel, AutoTokenizer
 
         spec = MODEL_LOCK[name]
         checkpoint = base / spec["directory"]
         hashes = verify_assets(base, [(spec["directory"], spec)])
+        self.device, self.gpu_name = resolve_device(device)
         torch.set_num_threads(CPU_THREADS)
         torch.manual_seed(0)
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
@@ -103,10 +142,11 @@ class FrozenEncoder:
             self.model = our_BertForCL.from_pretrained(checkpoint, config=config, model_args=options, local_files_only=True)
         else:
             self.model = AutoModel.from_pretrained(checkpoint, local_files_only=True)
+        self.model = self.model.to(self.device).eval()
         self.identity = {"model": spec["repo"], "revision": spec["revision"], "model_files_sha256": hashes,
                          "pooling": "avg" if self.sparse else "CLS", "normalize": "L2", "max_length": self.length,
-                         "batch_size": BATCH_SIZE, "cpu_threads": CPU_THREADS, "seed": 0, "device": "cpu",
-                         "precision": "float32", "token_audit": {}}
+                         "batch_size": BATCH_SIZE, "cpu_threads": CPU_THREADS, "seed": 0, "device": self.device,
+                         "gpu_name": self.gpu_name, "precision": "float32", "token_audit": {}}
 
     def encode_groups(self, groups):
         """Retain the original per-group batch boundaries and encoding settings."""
@@ -114,10 +154,11 @@ class FrozenEncoder:
         for group, texts in groups.items():
             self.identity["token_audit"][group] = token_audit(self.tokenizer, texts, self.length)
             vectors[group], seconds[group] = encode(texts, self.tokenizer, self.model, BATCH_SIZE,
-                                                    self.length, self.sparse, f"{self.name} {group}")
+                                                    self.length, self.sparse, f"{self.name} {group}",
+                                                    device=self.device)
         return vectors, self.identity, seconds
 
 
-def encode_groups(name, groups, base):
+def encode_groups(name, groups, base, device="auto"):
     """Encode each group with the same batch boundaries as the frozen comparisons."""
-    return FrozenEncoder(name, base).encode_groups(groups)
+    return FrozenEncoder(name, base, device=device).encode_groups(groups)

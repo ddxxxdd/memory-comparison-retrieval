@@ -1,8 +1,9 @@
-"""Lightweight offline NLI contradiction scorer (ONNX Runtime FP32 default, PyTorch FP32 fallback)."""
+"""Lightweight offline NLI contradiction scorer (auto GPU PyTorch or CPU ONNX FP32)."""
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 from pathlib import Path
 from typing import Callable, Sequence
@@ -10,15 +11,21 @@ import warnings
 
 import numpy as np
 
-from .encoders import CPU_THREADS
+from .encoders import CPU_THREADS, resolve_device, validate_device_spec
 
 
 DEFAULT_NLI_MODEL = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
-DEFAULT_NLI_BACKEND = "onnx_fp32"
+DEFAULT_NLI_BACKEND = "auto"
 DEFAULT_NLI_BATCH_SIZE = 8
 DEFAULT_NLI_MAX_LENGTH = 512
 ONNX_OPSET = 14
-SUPPORTED_NLI_BACKENDS = ("onnx_fp32", "pytorch_fp32")
+SUPPORTED_NLI_BACKENDS = (
+    "auto",
+    "pytorch_cuda_fp32",
+    "pytorch_cuda_fp16",
+    "onnx_fp32",
+    "pytorch_fp32",
+)
 _PROB_TOL = 1e-6
 
 NLIScorer = Callable[[Sequence[tuple[str, str]]], Sequence[float]]
@@ -139,16 +146,16 @@ def _export_onnx_fp32(model, tokenizer, onnx_path: Path, max_length: int, opset:
     tmp_path = onnx_path.with_name(f".{onnx_path.name}.{os.getpid()}.tmp")
     try:
         wrapper = _LogitsWrapper(model, input_names).eval()
-        torch.onnx.export(
-            wrapper,
-            dummy_args,
-            str(tmp_path),
-            input_names=input_names,
-            output_names=["logits"],
-            dynamic_axes=dynamic_axes,
-            opset_version=opset,
-            do_constant_folding=True,
-        )
+        export_kwargs = {
+            "input_names": input_names,
+            "output_names": ["logits"],
+            "dynamic_axes": dynamic_axes,
+            "opset_version": opset,
+            "do_constant_folding": True,
+        }
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            export_kwargs["dynamo"] = False
+        torch.onnx.export(wrapper, dummy_args, str(tmp_path), **export_kwargs)
         onnx.checker.check_model(str(tmp_path))
         os.replace(tmp_path, onnx_path)
     finally:
@@ -157,11 +164,12 @@ def _export_onnx_fp32(model, tokenizer, onnx_path: Path, max_length: int, opset:
 
 
 class LocalNLIScorer:
-    """Offline-first CPU NLI contradiction scorer (no INT8 quantization).
+    """Offline-first NLI contradiction scorer (no INT8 quantization).
 
-    Uses ONNX Runtime FP32 by default with a cached static `.onnx` export (opset >= 14),
-    length sorting, dynamic padding, and `batch_size=8`. Supports explicit switching or
-    fallback to PyTorch FP32 when ONNX export/runtime is unavailable.
+    With `backend="auto"` (default), uses `pytorch_cuda_fp32` when CUDA is available
+    (unless `device="cpu"` is requested), otherwise uses ONNX Runtime FP32 (cached
+    static `.onnx` export, opset >= 14, length sorting, dynamic padding) with fallback
+    to `pytorch_fp32`. Explicit INT8 backends are rejected.
     """
 
     def __init__(
@@ -169,6 +177,7 @@ class LocalNLIScorer:
         model: str | Path = DEFAULT_NLI_MODEL,
         *,
         backend: str = DEFAULT_NLI_BACKEND,
+        device: str = "auto",
         batch_size: int = DEFAULT_NLI_BATCH_SIZE,
         max_length: int = DEFAULT_NLI_MAX_LENGTH,
         cpu_threads: int = CPU_THREADS,
@@ -178,6 +187,7 @@ class LocalNLIScorer:
     ):
         if backend not in SUPPORTED_NLI_BACKENDS:
             raise ValueError(f"Unsupported NLI backend {backend!r}; expected one of {SUPPORTED_NLI_BACKENDS}")
+        validated_device = validate_device_spec(device)
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         if type(max_length) is not int or max_length < 1:
@@ -186,8 +196,11 @@ class LocalNLIScorer:
             raise ValueError("cpu_threads must be a positive integer")
         if type(opset) is not int or opset < 14:
             raise ValueError("ONNX opset must be an integer >= 14")
+        if backend in ("pytorch_cuda_fp32", "pytorch_cuda_fp16") and validated_device == "cpu":
+            raise ValueError(f"Backend {backend!r} requires CUDA and cannot use device='cpu'")
         self.model_name = str(model)
         self.backend = backend
+        self.requested_device = validated_device
         self.batch_size = batch_size
         self.max_length = max_length
         self.cpu_threads = cpu_threads
@@ -202,8 +215,23 @@ class LocalNLIScorer:
         self._id2label: dict[int, str] | None = None
         self._contradiction_index: int | None = None
         self._actual_backend: str | None = None
+        self._device: str | None = None
+        self._gpu_name: str | None = None
+        self._precision: str | None = None
         self._onnx_path: Path | None = None
         self._fallback_reason: str | None = None
+
+    def _select_backend_and_device(self) -> tuple[str, str, str | None]:
+        if self.backend == "auto":
+            resolved_dev, gpu_name = resolve_device(self.requested_device)
+            if resolved_dev.startswith("cuda:"):
+                return "pytorch_cuda_fp32", resolved_dev, gpu_name
+            return "onnx_fp32", "cpu", None
+        if self.backend in ("pytorch_cuda_fp32", "pytorch_cuda_fp16"):
+            cuda_request = "cuda" if self.requested_device == "auto" else self.requested_device
+            resolved_dev, gpu_name = resolve_device(cuda_request)
+            return self.backend, resolved_dev, gpu_name
+        return self.backend, "cpu", None
 
     def load(self):
         if self._actual_backend is not None:
@@ -216,17 +244,32 @@ class LocalNLIScorer:
         import transformers
         from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
 
+        chosen_backend, target_device, gpu_name = self._select_backend_and_device()
         torch.set_num_threads(self.cpu_threads)
         config = AutoConfig.from_pretrained(self.model_name, local_files_only=True)
         id2label_raw = getattr(config, "id2label", None)
         self._contradiction_index = resolve_contradiction_index(id2label_raw)
         self._id2label = {int(k): str(v) for k, v in id2label_raw.items()}
         self._tokenizer = AutoTokenizer.from_pretrained(self.model_name, local_files_only=True)
+        self._device = target_device
+        self._gpu_name = gpu_name
 
-        if self.backend == "pytorch_fp32":
+        if chosen_backend in ("pytorch_cuda_fp32", "pytorch_cuda_fp16"):
+            dtype = torch.float16 if chosen_backend == "pytorch_cuda_fp16" else torch.float32
+            self._torch_model = (
+                AutoModelForSequenceClassification.from_pretrained(self.model_name, local_files_only=True)
+                .to(device=target_device, dtype=dtype)
+                .eval()
+            )
+            self._precision = "float16" if chosen_backend == "pytorch_cuda_fp16" else "float32"
+            self._actual_backend = chosen_backend
+            return
+
+        if chosen_backend == "pytorch_fp32":
             self._torch_model = AutoModelForSequenceClassification.from_pretrained(
                 self.model_name, local_files_only=True
             ).eval()
+            self._precision = "float32"
             self._actual_backend = "pytorch_fp32"
             return
 
@@ -245,6 +288,7 @@ class LocalNLIScorer:
             # type_vocab_size=0 in DeBERTa-v3) are pruned during ONNX export.
             self._ort_input_names = [inp.name for inp in session.get_inputs()]
             self._onnx_path = onnx_path
+            self._precision = "float32"
             self._actual_backend = "onnx_fp32"
         except Exception as exc:
             if not self.fallback_to_pytorch:
@@ -258,6 +302,7 @@ class LocalNLIScorer:
             self._torch_model = AutoModelForSequenceClassification.from_pretrained(
                 self.model_name, local_files_only=True
             ).eval()
+            self._precision = "float32"
             self._actual_backend = "pytorch_fp32"
 
     def __call__(self, pairs: Sequence[tuple[str, str]]) -> np.ndarray:
@@ -284,6 +329,7 @@ class LocalNLIScorer:
                     probs[orig_idx] = float(batch_probs[pos, self._contradiction_index])
         else:
             import torch
+            is_cuda = self._device is not None and self._device.startswith("cuda:")
             with torch.no_grad():
                 for indices, batch in iter_length_sorted_batches(clean_pairs, self.batch_size):
                     premises = [p for p, _ in batch]
@@ -292,22 +338,32 @@ class LocalNLIScorer:
                         premises, hypotheses, padding=True, truncation=True,
                         max_length=self.max_length, return_tensors="pt",
                     )
+                    if is_cuda:
+                        encoded = {name: tensor.to(self._device) for name, tensor in encoded.items()}
                     logits = self._torch_model(**encoded).logits
-                    batch_probs = torch.softmax(logits, dim=-1).cpu().numpy()
+                    # Cast to float32 before softmax for numerical stability under FP16.
+                    probs_in = logits.float() if self._precision == "float16" else logits
+                    batch_probs = torch.softmax(probs_in, dim=-1).cpu().numpy()
                     for pos, orig_idx in enumerate(indices):
                         probs[orig_idx] = float(batch_probs[pos, self._contradiction_index])
         return validate_contradiction_probs(probs, len(clean_pairs))
 
     def identity(self) -> dict:
+        show_opset = self._actual_backend == "onnx_fp32" or (
+            self._actual_backend is None and self.backend == "onnx_fp32"
+        )
         return {
             "model": self.model_name,
             "requested_backend": self.backend,
             "actual_backend": self._actual_backend,
+            "device": self._device,
+            "gpu_name": self._gpu_name,
+            "precision": self._precision,
             "quantization": None,
             "batch_size": self.batch_size,
             "max_length": self.max_length,
             "cpu_threads": self.cpu_threads,
-            "onnx_opset": self.opset if self.backend == "onnx_fp32" else None,
+            "onnx_opset": self.opset if show_opset else None,
             "onnx_path": str(self._onnx_path) if self._onnx_path is not None else None,
             "id2label": self._id2label,
             "contradiction_index": self._contradiction_index,

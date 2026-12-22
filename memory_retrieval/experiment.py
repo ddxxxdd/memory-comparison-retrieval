@@ -69,7 +69,12 @@ def prepare_embeddings(dataset, args, methods, output):
         info["models"]["embedding"] = settings.embedding_identity()
         info["timing_seconds"]["embedding_total"] = time.perf_counter() - start
     else:
-        vectors, identity, elapsed = encode_groups("bge", texts, args.model_root)
+        device = getattr(args, "device", "auto")
+        vectors, identity, elapsed = (
+            encode_groups("bge", texts, args.model_root)
+            if device == "auto"
+            else encode_groups("bge", texts, args.model_root, device=device)
+        )
         info["models"]["embedding"] = identity
         info["timing_seconds"]["bge"] = elapsed
     if with_probes or args.embedding_backend == "api":
@@ -155,9 +160,14 @@ def score_sparsecl(dataset, methods, vectors, args, info):
     groups = {"memories": [m.content.strip() for m in dataset.memories],
               "queries": [q["content"].strip() for q in dataset.queries]}
     rows = {}
+    device = getattr(args, "device", "auto")
     for arm in arms:
         name = arm.removeprefix("sparsecl_")
-        sparse, identity, seconds = encode_groups(name, groups, args.model_root)
+        sparse, identity, seconds = (
+            encode_groups(name, groups, args.model_root)
+            if device == "auto"
+            else encode_groups(name, groups, args.model_root, device=device)
+        )
         alpha = MODEL_LOCK[name]["alpha"]
         info["models"][arm] = {**identity, "alpha": alpha}
         info["timing_seconds"][arm] = seconds
@@ -223,7 +233,12 @@ def prepare_anchored_experiment(dataset, args, methods, output, *, nli_scorer=No
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(extract_anchored_probes, client, dataset.queries, getattr(args, "probe_workers", 4))
         started = time.perf_counter()
-        encoder = FrozenEncoder("bge", args.model_root)
+        device = getattr(args, "device", "auto")
+        encoder = (
+            FrozenEncoder("bge", args.model_root)
+            if device == "auto"
+            else FrozenEncoder("bge", args.model_root, device=device)
+        )
         info["timing_seconds"]["bge_load_verify"] = time.perf_counter() - started
         vectors, identity, seconds = encoder.encode_groups(texts)
         info["models"]["embedding"] = identity
@@ -265,6 +280,7 @@ def prepare_anchored_experiment(dataset, args, methods, output, *, nli_scorer=No
         active_scorer = nli_scorer or LocalNLIScorer(
             model=getattr(args, "nli_model", DEFAULT_NLI_MODEL),
             backend=getattr(args, "nli_backend", DEFAULT_NLI_BACKEND),
+            device=getattr(args, "device", "auto"),
             batch_size=getattr(args, "nli_batch_size", DEFAULT_NLI_BATCH_SIZE),
         )
         if hasattr(active_scorer, "load"):
@@ -320,7 +336,7 @@ def run(dataset, args, output, methods, *, nli_scorer=None):
            "query_ids": qids, "scenario_ids": [s for s in sizes if s is not None],
            "library_sizes": [{"scenario_id": s, "memories": n} for s, n in sizes.items()],
            "input": "Original content only, ranked within the query's memory bank", "seed_sampling": args.seed,
-           "embedding_backend": args.embedding_backend, "gamma": args.gamma,
+           "embedding_backend": args.embedding_backend, "device": getattr(args, "device", "auto"), "gamma": args.gamma,
            "bm25": {"k1": 1.2, "b": 0.75}, "hybrid": {"rrf_constant": 60, "equal_weights": True},
            "candidate_pool": {"sparsecl": "IndexHNSWFlat", "M": 64, "efSearch": INITIAL_RETRIEVAL_DEPTH},
            "code_sha256": {p.name: sha256_file(p) for p in sorted(Path(__file__).parent.glob("*.py"))}}
@@ -423,6 +439,11 @@ def run(dataset, args, output, methods, *, nli_scorer=None):
         nli_meta = info["models"].get("nli") or {}
         if NLI_ABSORBING_GRAPH_METHOD in methods and nli_meta:
             cfg["nli_absorbing_graph"]["nli_actual_backend"] = nli_meta.get("actual_backend")
+            cfg["nli_absorbing_graph"]["nli_device"] = nli_meta.get("device")
+            cfg["nli_absorbing_graph"]["nli_gpu_name"] = nli_meta.get("gpu_name")
+            cfg["nli_absorbing_graph"]["nli_precision"] = nli_meta.get("precision")
+        emb_meta = info["models"].get("embedding") or {}
+        cfg["actual_device"] = emb_meta.get("device") or nli_meta.get("device")
         packages = {"numpy": np.__version__}
         if vectors and args.embedding_backend == "bge":
             packages.update({p: importlib.metadata.version(p) for p in ("torch", "transformers")})

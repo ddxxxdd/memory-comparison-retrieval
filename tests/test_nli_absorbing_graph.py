@@ -66,10 +66,16 @@ def test_main_method_and_locked_constants_preserve_state_contrast():
     assert NLI_ABSORBING_GRAPH_METHOD in GRAPH_METHODS
     assert (NLI_ABSORBING_TOP_M, NLI_ABSORBING_D_TAIL, NLI_ABSORBING_BETA, NLI_ABSORBING_LAMBDA) == (30, 1.0, 0.5, 2.5)
     assert DEFAULT_NLI_MODEL == "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
-    assert DEFAULT_NLI_BACKEND == "onnx_fp32"
+    assert DEFAULT_NLI_BACKEND == "auto"
     assert DEFAULT_NLI_BATCH_SIZE == 8
     assert ONNX_OPSET >= 14
-    assert SUPPORTED_NLI_BACKENDS == ("onnx_fp32", "pytorch_fp32")
+    assert SUPPORTED_NLI_BACKENDS == (
+        "auto",
+        "pytorch_cuda_fp32",
+        "pytorch_cuda_fp16",
+        "onnx_fp32",
+        "pytorch_fp32",
+    )
     assert "q_vec" not in signature(compute_nli_absorbing_graph_scores).parameters
 
 
@@ -124,8 +130,11 @@ def test_local_nli_scorer_validation_and_empty_short_circuit():
     assert empty.shape == (0,) and empty.dtype == np.float64
     ident = scorer.identity()
     assert ident["model"] == DEFAULT_NLI_MODEL
-    assert ident["requested_backend"] == "onnx_fp32"
+    assert ident["requested_backend"] == "auto"
     assert ident["actual_backend"] is None
+    assert ident["device"] is None
+    assert ident["gpu_name"] is None
+    assert ident["precision"] is None
     assert ident["quantization"] is None
     assert ident["batch_size"] == 8
     assert ident["local_files_only"] is True
@@ -133,6 +142,11 @@ def test_local_nli_scorer_validation_and_empty_short_circuit():
     for kwargs in (
         {"backend": "onnx_int8"},
         {"backend": "int8"},
+        {"backend": "cuda_int8"},
+        {"backend": "pytorch_cuda_fp32", "device": "cpu"},
+        {"backend": "pytorch_cuda_fp16", "device": "cpu"},
+        {"device": "mps"},
+        {"device": "gpu"},
         {"batch_size": 0},
         {"max_length": 0},
         {"cpu_threads": 0},
@@ -337,8 +351,9 @@ def test_cli_defaults_and_run_config_metadata(tmp_path, monkeypatch):
     assert meta["d_tail"] == 1.0
     assert meta["beta"] == 0.5
     assert meta["lambda"] == 2.5
+    assert cfg["device"] == "auto"
     assert meta["nli_model"] == DEFAULT_NLI_MODEL
-    assert meta["nli_backend"] == "onnx_fp32"
+    assert meta["nli_backend"] == "auto"
     assert meta["batch_size"] == 8
     assert meta["new_state_score_used"] is False
     assert meta["a_positive_gate"] is False
@@ -349,10 +364,52 @@ def test_cli_defaults_and_run_config_metadata(tmp_path, monkeypatch):
     assert report["groups"]["all"]["methods"]["nli_absorbing_graph"]["at_k"]["3"]["hits"] == 1
 
 
-@pytest.mark.parametrize("option,value", [("--nli-backend", "int8"), ("--nli-batch-size", "0")])
+@pytest.mark.parametrize(
+    "option,value",
+    [("--nli-backend", "int8"), ("--nli-backend", "cuda_int8"), ("--nli-batch-size", "0"), ("--device", "mps")],
+)
 def test_cli_rejects_invalid_nli_options_before_loading_data(option, value):
     with pytest.raises(SystemExit):
         run_cli(["--dataset", "unused", option, value])
+
+
+def test_auto_routing_and_device_validation(monkeypatch):
+    from memory_retrieval.encoders import resolve_device, validate_device_spec
+
+    assert validate_device_spec("AUTO") == "auto"
+    assert validate_device_spec("cuda") == "cuda"
+    assert validate_device_spec("cuda:01") == "cuda:1"
+    for bad in ("mps", "gpu", "cuda:-1", 123):
+        with pytest.raises(ValueError):
+            validate_device_spec(bad)
+
+    fake_cuda_on = types.ModuleType("torch")
+    fake_cuda_on.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: 2,
+        get_device_name=lambda i: f"MockGPU-{i}",
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_cuda_on)
+    assert resolve_device("auto") == ("cuda:0", "MockGPU-0")
+    assert resolve_device("cuda:1") == ("cuda:1", "MockGPU-1")
+    assert resolve_device("cpu") == ("cpu", None)
+    assert LocalNLIScorer(backend="auto")._select_backend_and_device() == ("pytorch_cuda_fp32", "cuda:0", "MockGPU-0")
+    assert LocalNLIScorer(backend="auto", device="cpu")._select_backend_and_device() == ("onnx_fp32", "cpu", None)
+    assert LocalNLIScorer(backend="pytorch_cuda_fp16")._select_backend_and_device() == (
+        "pytorch_cuda_fp16", "cuda:0", "MockGPU-0"
+    )
+    with pytest.raises(RuntimeError):
+        resolve_device("cuda:2")
+
+    fake_cuda_off = types.ModuleType("torch")
+    fake_cuda_off.cuda = types.SimpleNamespace(is_available=lambda: False, device_count=lambda: 0)
+    monkeypatch.setitem(sys.modules, "torch", fake_cuda_off)
+    assert resolve_device("auto") == ("cpu", None)
+    assert LocalNLIScorer(backend="auto")._select_backend_and_device() == ("onnx_fp32", "cpu", None)
+    with pytest.raises(RuntimeError):
+        LocalNLIScorer(backend="pytorch_cuda_fp32")._select_backend_and_device()
+    with pytest.raises(RuntimeError):
+        LocalNLIScorer(backend="pytorch_cuda_fp16")._select_backend_and_device()
 
 
 def test_nli_load_timing_actual_backend_and_onnxruntime_package(tmp_path, monkeypatch):
@@ -420,7 +477,8 @@ def test_nli_load_timing_actual_backend_and_onnxruntime_package(tmp_path, monkey
 
         def identity(self):
             return {"model": DEFAULT_NLI_MODEL, "requested_backend": "onnx_fp32",
-                    "actual_backend": "onnx_fp32", "batch_size": 8, "quantization": None}
+                    "actual_backend": "onnx_fp32", "device": "cpu", "gpu_name": None,
+                    "precision": "float32", "batch_size": 8, "quantization": None}
 
     real_run = experiment.run
     monkeypatch.setattr(
@@ -436,6 +494,9 @@ def test_nli_load_timing_actual_backend_and_onnxruntime_package(tmp_path, monkey
     assert "anchored_graph_and_scoring" in report["timing"]
     cfg = json.loads((output / "run_config.json").read_text(encoding="utf-8"))
     assert cfg["nli_absorbing_graph"]["nli_actual_backend"] == "onnx_fp32"
+    assert cfg["nli_absorbing_graph"]["nli_device"] == "cpu"
+    assert cfg["nli_absorbing_graph"]["nli_precision"] == "float32"
+    assert cfg["actual_device"] == "cpu"
     assert cfg["packages"]["onnxruntime"] == "mock-onnxruntime"
     assert "onnxruntime" in requested_packages
 

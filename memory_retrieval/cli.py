@@ -54,6 +54,8 @@ def run_cli(argv=None, *, default_methods=(MAIN_METHOD,)):
     parser.add_argument("--env", type=Path, help="LLM 或可选向量 API 的 .env 文件")
     parser.add_argument("--cache", type=Path, help="可复用的探针响应缓存，默认在本次实验目录创建")
     parser.add_argument("--embedding-backend", choices=("bge", "api"), default="bge")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
+                        help="编码与 NLI 推理设备（默认 auto：有可用 CUDA 自动走 GPU，否则回退 CPU）")
     parser.add_argument("--model-root", "--sparsecl-root", dest="model_root", type=Path, default=MODEL_ROOT,
                         help="包含冻结权重和官方 SparseCL 源码的本地目录")
     parser.add_argument("--gamma", type=float, default=ORTHO_GAMMA)
@@ -65,7 +67,7 @@ def run_cli(argv=None, *, default_methods=(MAIN_METHOD,)):
     parser.add_argument("--nli-model", default=DEFAULT_NLI_MODEL,
                         help="轻量 NLI 模型名或本地目录（默认本地离线优先）")
     parser.add_argument("--nli-backend", choices=SUPPORTED_NLI_BACKENDS, default=DEFAULT_NLI_BACKEND,
-                        help="NLI 推理后端（默认 onnx_fp32，支持切换/回退 pytorch_fp32，不启用 INT8）")
+                        help="NLI 推理后端（默认 auto：有 CUDA 走 pytorch_cuda_fp32，无 CUDA 走 onnx_fp32，不启用 INT8）")
     parser.add_argument("--nli-batch-size", type=int, default=DEFAULT_NLI_BATCH_SIZE,
                         help="NLI 长度排序动态 padding 批大小（默认 8）")
     for name in ("queries", "memories", "gold"):
