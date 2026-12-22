@@ -13,15 +13,18 @@ import numpy as np
 from .api import APIClient, usage_summary
 from .baselines import BM25, rank, reciprocal_rank_fusion
 from .bipolar_graph import (ANCHORED_METHODS, ANCHORED_PROMPT_SHA256, GRAPH_METHODS,
+                            NLI_ABSORBING_BETA, NLI_ABSORBING_D_TAIL, NLI_ABSORBING_GRAPH_METHOD,
+                            NLI_ABSORBING_LAMBDA, NLI_ABSORBING_TOP_M,
                             STATE_CONTRAST_BETA, STATE_CONTRAST_EDGE_SIGMA, STATE_CONTRAST_K,
                             STATE_CONTRAST_LAMBDA, STATE_CONTRAST_METHOD, audit_anchored_probes,
                             build_knn_transition, build_state_contrast_graph,
-                            compute_bipolar_diffusion_scores, compute_state_contrast_scores,
-                            extract_anchored_probes)
+                            compute_bipolar_diffusion_scores, compute_nli_absorbing_graph_scores,
+                            compute_state_contrast_scores, extract_anchored_probes)
 from .config import Settings
 from .data import fingerprint, sha256_file, write_json, write_jsonl
 from .encoders import CPU_THREADS, MODEL_LOCK, FrozenEncoder, encode_groups
 from .evaluation import grouped_ranking_metrics, ranking_metrics, target_ids
+from .nli import DEFAULT_NLI_BACKEND, DEFAULT_NLI_BATCH_SIZE, DEFAULT_NLI_MODEL, LocalNLIScorer
 from .ocsp import (ADAPTIVE_MAX_K, ADAPTIVE_MIN_ORTHO_PROJ, ADAPTIVE_MIN_VIOLATION_SIM,
                    ONLINE_ZERO_SHOT_BIPOLAR_PROMPT, TOP_KS, compute_subspace_ocsp_scores,
                    extract_online_bipolar_probes, score_fixed_k, score_variable_candidates)
@@ -30,7 +33,7 @@ from .sparsecl import (INITIAL_RETRIEVAL_DEPTH, SPARSECL_SCORE_FORMULA, SPARSECL
 
 
 BASELINES = ("bm25", "dense", "hybrid", "sparsecl_arguana", "sparsecl_msmarco", "sparsecl_hotpotqa")
-MAIN_METHOD = STATE_CONTRAST_METHOD
+MAIN_METHOD = NLI_ABSORBING_GRAPH_METHOD
 LEGACY_METHOD = "ocsp_qr"
 ABLATION = "probes_only_no_ortho"
 
@@ -172,17 +175,23 @@ def score_sparsecl(dataset, methods, vectors, args, info):
     return rows
 
 
-def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.2, beta=0.3):
+def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.2, beta=0.3,
+                        nli_scorer=None):
     rows = {name: {} for name in methods if name in GRAPH_METHODS}
     legacy_methods = set(ANCHORED_METHODS).intersection(rows)
     use_state_contrast = STATE_CONTRAST_METHOD in rows
+    use_nli_graph = NLI_ABSORBING_GRAPH_METHOD in rows
+    scorer = nli_scorer
+    if use_nli_graph and scorer is None:
+        scorer = LocalNLIScorer()
     for memory_idx, query_idx in dataset.groups().values():
         docs = [dataset.memories[i] for i in memory_idx]
         bank = vectors["memories"][memory_idx]
         transition = build_knn_transition(bank, docs, k=k) if legacy_methods else None
-        state_graph = build_state_contrast_graph(bank, docs) if use_state_contrast else None
+        state_graph = build_state_contrast_graph(bank, docs) if (use_state_contrast or use_nli_graph) else None
         for i in query_idx:
             scores = {}
+            query = dataset.queries[i]
             if legacy_methods:
                 scores.update(compute_bipolar_diffusion_scores(
                     vectors["queries"][i], vectors["anchored_violation_probes"][i], bank, transition, docs,
@@ -190,13 +199,15 @@ def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.
             if use_state_contrast:
                 scores[STATE_CONTRAST_METHOD] = compute_state_contrast_scores(
                     vectors["queries"][i], vectors["anchored_violation_probes"][i], bank, state_graph)
-            query = dataset.queries[i]
+            if use_nli_graph:
+                scores[NLI_ABSORBING_GRAPH_METHOD] = compute_nli_absorbing_graph_scores(
+                    query["content"], vectors["anchored_violation_probes"][i], bank, docs, state_graph, scorer)
             for name in rows:
                 rows[name][query["query_id"]] = ranked_row(query, docs, name, scores[name])
     return rows
 
 
-def prepare_anchored_experiment(dataset, args, methods, output):
+def prepare_anchored_experiment(dataset, args, methods, output, *, nli_scorer=None):
     """Overlap new LLM requests with BGE and SparseCL, keeping BGE loaded once."""
     if args.embedding_backend != "bge":
         raise ValueError("Anchored graph methods require the frozen BGE encoder")
@@ -248,11 +259,26 @@ def prepare_anchored_experiment(dataset, args, methods, output):
         old_rows, details = score_original_text(dataset, legacy_methods, vectors, probes, args.gamma)
         rows.update(old_rows)
         legacy_events = legacy_client.events
+    use_nli_graph = NLI_ABSORBING_GRAPH_METHOD in methods
+    active_scorer = None
+    if use_nli_graph:
+        active_scorer = nli_scorer or LocalNLIScorer(
+            model=getattr(args, "nli_model", DEFAULT_NLI_MODEL),
+            backend=getattr(args, "nli_backend", DEFAULT_NLI_BACKEND),
+            batch_size=getattr(args, "nli_batch_size", DEFAULT_NLI_BATCH_SIZE),
+        )
+        if hasattr(active_scorer, "load"):
+            load_started = time.perf_counter()
+            active_scorer.load()
+            info["timing_seconds"]["nli_load"] = time.perf_counter() - load_started
     started = time.perf_counter()
     rows.update(score_anchored_text(dataset, methods, vectors, k=getattr(args, "graph_k", 5),
                                    top_seeds=getattr(args, "graph_seeds", 5),
-                                   alpha=getattr(args, "graph_alpha", 0.2), beta=getattr(args, "graph_beta", 0.3)))
+                                   alpha=getattr(args, "graph_alpha", 0.2), beta=getattr(args, "graph_beta", 0.3),
+                                   nli_scorer=active_scorer))
     info["timing_seconds"]["anchored_graph_and_scoring"] = time.perf_counter() - started
+    if use_nli_graph and hasattr(active_scorer, "identity"):
+        info["models"]["nli"] = active_scorer.identity()
     info["usage"] = usage_summary(client.events + legacy_events)
     return vectors, probes, info, rows, details
 
@@ -285,7 +311,7 @@ def save_probe_report(output, dataset, info, rankings, details, metrics, gamma):
     write_json(output / "summary.json", summary)
 
 
-def run(dataset, args, output, methods):
+def run(dataset, args, output, methods, *, nli_scorer=None):
     started = time.perf_counter()
     qids = [q["query_id"] for q in dataset.queries]
     sizes = {scene: len(indices) for scene, (indices, _) in dataset.groups().items()}
@@ -322,6 +348,25 @@ def run(dataset, args, output, methods):
             "lambda": STATE_CONTRAST_LAMBDA,
             "solver": "exact_dense_linear_solve_all_candidates",
         }
+    if NLI_ABSORBING_GRAPH_METHOD in methods:
+        cfg["nli_absorbing_graph"] = {
+            "initial_score": "single_side_centered_four_probe_arithmetic_mean_shifted_by_scene_minimum",
+            "new_state_score_used": False,
+            "a_positive_gate": False,
+            "graph_k": STATE_CONTRAST_K,
+            "edge_threshold": f"non_diagonal_cosine_mean_plus_{STATE_CONTRAST_EDGE_SIGMA:g}_population_std",
+            "edge_weight": "directed_positive_excess_no_symmetrization",
+            "row_normalized": False,
+            "top_m": NLI_ABSORBING_TOP_M,
+            "d_tail": NLI_ABSORBING_D_TAIL,
+            "abandon_weight": "one_minus_nli_contradiction_prob_on_top_m_else_d_tail",
+            "beta": NLI_ABSORBING_BETA,
+            "lambda": NLI_ABSORBING_LAMBDA,
+            "nli_model": getattr(args, "nli_model", DEFAULT_NLI_MODEL),
+            "nli_backend": getattr(args, "nli_backend", DEFAULT_NLI_BACKEND),
+            "batch_size": getattr(args, "nli_batch_size", DEFAULT_NLI_BATCH_SIZE),
+            "solver": "exact_dense_linear_solve_all_candidates",
+        }
     if set(methods) != {"bm25"} and args.embedding_backend == "bge":
         cfg["model_lock_sha256"] = sha256_file(Path(__file__).with_name("model_lock.json"))
     if any(name.startswith("sparsecl_") for name in methods):
@@ -334,7 +379,9 @@ def run(dataset, args, output, methods):
     write_json(output / "run_config.json", cfg)
     try:
         if with_anchored:
-            vectors, probes, info, rows, details = prepare_anchored_experiment(dataset, args, methods, output)
+            vectors, probes, info, rows, details = prepare_anchored_experiment(
+                dataset, args, methods, output, nli_scorer=nli_scorer
+            )
         else:
             vectors, probes, info = prepare_embeddings(dataset, args, methods, output)
             rows, details = score_original_text(dataset, methods, vectors, probes, args.gamma)
@@ -373,9 +420,14 @@ def run(dataset, args, output, methods):
                 native_text = f"{native['hits']}/{native['gold_pairs']}" if native else "—"
                 table.append(f"| {name} | {' | '.join(hits)} | {metric['ndcg_at_10']:.4f} | {native_text} |")
         (output / "report.zh.md").write_text("\n".join(table) + "\n", encoding="utf-8")
+        nli_meta = info["models"].get("nli") or {}
+        if NLI_ABSORBING_GRAPH_METHOD in methods and nli_meta:
+            cfg["nli_absorbing_graph"]["nli_actual_backend"] = nli_meta.get("actual_backend")
         packages = {"numpy": np.__version__}
         if vectors and args.embedding_backend == "bge":
             packages.update({p: importlib.metadata.version(p) for p in ("torch", "transformers")})
+        if nli_meta.get("actual_backend") == "onnx_fp32":
+            packages["onnxruntime"] = importlib.metadata.version("onnxruntime")
         if any(name.startswith("sparsecl_") for name in methods):
             packages["faiss-cpu"] = importlib.metadata.version("faiss-cpu")
         cfg.update(status="completed", completed_at_utc=datetime.now(timezone.utc).isoformat(), models=info["models"], packages=packages)

@@ -15,6 +15,7 @@ from .api import APIError, usage_summary
 from .baselines import rank
 from .config import endpoint
 from .data import canonical_json
+from .nli import validate_contradiction_probs
 
 
 ANCHORED_FOUR_DIM_PROMPT = '''Treat query as an established new fact. Generate four older-memory statements that directly contradict query or are directly invalidated when query is true.
@@ -32,11 +33,16 @@ Keep the same subject, referents, and applicable temporal scope. Express each ol
 ANCHORED_PROMPT_SHA256 = hashlib.sha256(ANCHORED_FOUR_DIM_PROMPT.encode("utf-8")).hexdigest()
 ANCHORED_METHODS = ("anchored_bipolar_diffusion", "anchored_probes_only", "anchored_pos_diffusion")
 STATE_CONTRAST_METHOD = "state_contrast_graph"
-GRAPH_METHODS = (*ANCHORED_METHODS, STATE_CONTRAST_METHOD)
+NLI_ABSORBING_GRAPH_METHOD = "nli_absorbing_graph"
+GRAPH_METHODS = (*ANCHORED_METHODS, STATE_CONTRAST_METHOD, NLI_ABSORBING_GRAPH_METHOD)
 STATE_CONTRAST_K = 5
 STATE_CONTRAST_EDGE_SIGMA = 2.0
 STATE_CONTRAST_BETA = 2.0
 STATE_CONTRAST_LAMBDA = 2.5
+NLI_ABSORBING_TOP_M = 30
+NLI_ABSORBING_D_TAIL = 1.0
+NLI_ABSORBING_BETA = 0.5
+NLI_ABSORBING_LAMBDA = 2.5
 NEGATION = re.compile(r"\b(?:not|never|no|none|neither|nor|nothing|nobody|nowhere|cannot|without)\b|n['’]t\b", re.I)
 
 
@@ -254,4 +260,71 @@ def compute_state_contrast_scores(q_vec, viol_vecs, bank, weights):
     scores = np.linalg.solve(system, initial)
     if not np.isfinite(scores).all():
         raise ValueError("state-contrast solve produced nonfinite scores")
+    return scores
+
+
+def compute_nli_absorbing_graph_scores(
+    query_text,
+    viol_vecs,
+    bank,
+    docs,
+    weights,
+    nli_scorer,
+    *,
+    top_m=NLI_ABSORBING_TOP_M,
+    d_tail=NLI_ABSORBING_D_TAIL,
+    beta=NLI_ABSORBING_BETA,
+    lam=NLI_ABSORBING_LAMBDA,
+):
+    """Solve the single-side centered graph equation with local Top-M NLI absorption."""
+    if not isinstance(query_text, str):
+        raise ValueError("query_text must be a string")
+    if not callable(nli_scorer):
+        raise ValueError("nli_scorer must be callable")
+    if type(top_m) is not int or top_m < 1:
+        raise ValueError("top_m must be a positive integer")
+    for name, value in (("d_tail", d_tail), ("beta", beta), ("lam", lam)):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+
+    bank = _as_unit_matrix(bank, "bank", allow_empty=True)
+    probes = _as_unit_matrix(viol_vecs, "viol_vecs")
+    weights = np.asarray(weights, dtype=np.float64)
+    count, dimension = bank.shape
+    if count != len(docs):
+        raise ValueError("bank must contain one vector per document")
+    if probes.shape != (4, dimension):
+        raise ValueError("viol_vecs must contain exactly four unit vectors matching bank dimensions")
+    if (weights.shape != (count, count) or not np.isfinite(weights).all()
+            or np.any(weights < 0) or np.any(np.diag(weights) != 0)):
+        raise ValueError("weights must be a finite nonnegative graph with a zero diagonal")
+    if count == 0:
+        return np.zeros((0,), dtype=np.float64)
+
+    # Single-side old-bank centering using only the 4-probe arithmetic mean (no new-state score a_i).
+    bank_mean = bank.mean(axis=0)
+    centered_bank = bank - bank_mean
+    probe_mean = probes.mean(axis=0)
+    old_state_score = centered_bank @ (probe_mean - bank_mean)
+    initial = old_state_score - old_state_score.min()
+
+    degree = weights.sum(axis=1)
+    laplacian = np.diag(degree) - weights
+    base_system = np.eye(count) + lam * laplacian
+
+    initial_scores = np.linalg.solve(base_system, initial)
+    if not np.isfinite(initial_scores).all():
+        raise ValueError("nli-absorbing-graph initial solve produced nonfinite scores")
+    selected = rank(initial_scores, docs)[:top_m]
+
+    pairs = [(query_text, docs[idx].content) for idx in selected]
+    contradiction_probs = validate_contradiction_probs(nli_scorer(pairs), len(selected))
+    abandon = np.full(count, d_tail, dtype=np.float64)
+    for idx, prob in zip(selected, contradiction_probs):
+        abandon[idx] = 1.0 - prob
+
+    system = base_system + beta * np.diag(abandon)
+    scores = np.linalg.solve(system, initial)
+    if not np.isfinite(scores).all():
+        raise ValueError("nli-absorbing-graph solve produced nonfinite scores")
     return scores

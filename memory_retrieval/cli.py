@@ -12,6 +12,7 @@ from .data import read_jsonl
 from .dataset import load_dataset
 from .encoders import MODEL_ROOT
 from .experiment import ABLATION, BASELINES, LEGACY_METHOD, MAIN_METHOD, run
+from .nli import DEFAULT_NLI_BACKEND, DEFAULT_NLI_BATCH_SIZE, DEFAULT_NLI_MODEL, SUPPORTED_NLI_BACKENDS
 from .ocsp import ORTHO_GAMMA
 
 
@@ -61,6 +62,12 @@ def run_cli(argv=None, *, default_methods=(MAIN_METHOD,)):
     parser.add_argument("--graph-alpha", type=float, default=0.2)
     parser.add_argument("--graph-beta", type=float, default=0.3)
     parser.add_argument("--probe-workers", type=int, default=4)
+    parser.add_argument("--nli-model", default=DEFAULT_NLI_MODEL,
+                        help="轻量 NLI 模型名或本地目录（默认本地离线优先）")
+    parser.add_argument("--nli-backend", choices=SUPPORTED_NLI_BACKENDS, default=DEFAULT_NLI_BACKEND,
+                        help="NLI 推理后端（默认 onnx_fp32，支持切换/回退 pytorch_fp32，不启用 INT8）")
+    parser.add_argument("--nli-batch-size", type=int, default=DEFAULT_NLI_BATCH_SIZE,
+                        help="NLI 长度排序动态 padding 批大小（默认 8）")
     for name in ("queries", "memories", "gold"):
         parser.add_argument(f"--{name}", type=Path, help=f"显式指定 {name}.jsonl")
     source_mode = parser.add_mutually_exclusive_group()
@@ -71,8 +78,8 @@ def run_cli(argv=None, *, default_methods=(MAIN_METHOD,)):
         parser.error("--limit 必须大于等于 0")
     if not math.isfinite(args.gamma):
         parser.error("--gamma 必须是有限数")
-    if min(args.graph_k, args.graph_seeds, args.probe_workers) < 1:
-        parser.error("--graph-k、--graph-seeds 和 --probe-workers 必须大于 0")
+    if min(args.graph_k, args.graph_seeds, args.probe_workers, args.nli_batch_size) < 1:
+        parser.error("--graph-k、--graph-seeds、--probe-workers 和 --nli-batch-size 必须大于 0")
     if not math.isfinite(args.graph_alpha) or not 0 <= args.graph_alpha <= 1:
         parser.error("--graph-alpha 必须是 [0, 1] 内的有限数")
     if not math.isfinite(args.graph_beta) or args.graph_beta < 0:
@@ -88,7 +95,7 @@ def run_cli(argv=None, *, default_methods=(MAIN_METHOD,)):
     if args.embedding_backend == "api" and any(name.startswith("sparsecl_") for name in methods):
         parser.error("SparseCL 的初召回需要冻结 BGE，请使用 --embedding-backend bge")
     if args.embedding_backend == "api" and set(GRAPH_METHODS).intersection(methods):
-        parser.error("锚定图扩散方法需要冻结 BGE，请使用 --embedding-backend bge")
+        parser.error("锚定图检索方法需要冻结 BGE，请使用 --embedding-backend bge")
     scenario_ids, query_ids = split_ids(args.scenario_ids), split_ids(args.query_ids)
     if scenario_ids == [] or query_ids == []:
         parser.error("至少指定一个有效 ID")
