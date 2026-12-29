@@ -60,7 +60,7 @@ def exact_reference(query_text, probes, bank, docs, weights, p_con_by_id,
 
 
 def test_main_method_and_locked_constants_preserve_state_contrast():
-    assert experiment.MAIN_METHOD == NLI_ABSORBING_GRAPH_METHOD == "nli_absorbing_graph"
+    assert NLI_ABSORBING_GRAPH_METHOD == "nli_absorbing_graph"
     assert STATE_CONTRAST_METHOD == "state_contrast_graph"
     assert STATE_CONTRAST_METHOD in GRAPH_METHODS
     assert NLI_ABSORBING_GRAPH_METHOD in GRAPH_METHODS
@@ -337,12 +337,13 @@ def test_cli_defaults_and_run_config_metadata(tmp_path, monkeypatch):
             return {"model": DEFAULT_NLI_MODEL, "requested_backend": "onnx_fp32",
                     "actual_backend": "stub", "batch_size": 8, "quantization": None}
 
-    # Verify run_cli uses MAIN_METHOD (nli_absorbing_graph) by default with injected stub scorer.
+    # Verify run_cli still runs the historical nli_absorbing_graph arm when requested explicitly.
     real_run = experiment.run
     monkeypatch.setattr("memory_retrieval.cli.run",
                         lambda dataset, args, output, methods: real_run(dataset, args, output, methods, nli_scorer=StubScorer()))
     with redirect_stdout(StringIO()):
-        output = run_cli(["--dataset", str(tmp_path), "--output", str(tmp_path / "run"), "--model-root", str(root)])
+        output = run_cli(["--dataset", str(tmp_path), "--output", str(tmp_path / "run"),
+                          "--model-root", str(root), "--arms", "nli_absorbing_graph"])
 
     cfg = json.loads((output / "run_config.json").read_text(encoding="utf-8"))
     assert cfg["methods_run"] == ["nli_absorbing_graph"]
@@ -486,7 +487,8 @@ def test_nli_load_timing_actual_backend_and_onnxruntime_package(tmp_path, monkey
         lambda dataset, args, output, methods: real_run(dataset, args, output, methods, nli_scorer=LoadableStubScorer()),
     )
     with redirect_stdout(StringIO()):
-        output = run_cli(["--dataset", str(tmp_path), "--output", str(tmp_path / "run_ort"), "--model-root", str(root)])
+        output = run_cli(["--dataset", str(tmp_path), "--output", str(tmp_path / "run_ort"),
+                          "--model-root", str(root), "--arms", "nli_absorbing_graph"])
 
     assert call_order == ["load", "score"]
     report = json.loads((output / "report.json").read_text(encoding="utf-8"))

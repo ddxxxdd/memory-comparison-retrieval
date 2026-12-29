@@ -34,7 +34,8 @@ ANCHORED_PROMPT_SHA256 = hashlib.sha256(ANCHORED_FOUR_DIM_PROMPT.encode("utf-8")
 ANCHORED_METHODS = ("anchored_bipolar_diffusion", "anchored_probes_only", "anchored_pos_diffusion")
 STATE_CONTRAST_METHOD = "state_contrast_graph"
 NLI_ABSORBING_GRAPH_METHOD = "nli_absorbing_graph"
-GRAPH_METHODS = (*ANCHORED_METHODS, STATE_CONTRAST_METHOD, NLI_ABSORBING_GRAPH_METHOD)
+SI_PA_UD_METHOD = "si_pa_ud_graph"
+GRAPH_METHODS = (*ANCHORED_METHODS, STATE_CONTRAST_METHOD, NLI_ABSORBING_GRAPH_METHOD, SI_PA_UD_METHOD)
 STATE_CONTRAST_K = 5
 STATE_CONTRAST_EDGE_SIGMA = 2.0
 STATE_CONTRAST_BETA = 2.0
@@ -43,6 +44,11 @@ NLI_ABSORBING_TOP_M = 30
 NLI_ABSORBING_D_TAIL = 1.0
 NLI_ABSORBING_BETA = 0.5
 NLI_ABSORBING_LAMBDA = 2.5
+SI_PA_UD_TOP_M = 30
+SI_PA_UD_D_TAIL = 1.0
+SI_PA_UD_BETA = 0.5
+SI_PA_UD_ALPHA = 1.0
+SI_PA_UD_ACTIVE_DEGREE_EPS = 1e-6
 NEGATION = re.compile(r"\b(?:not|never|no|none|neither|nor|nothing|nobody|nowhere|cannot|without)\b|n['’]t\b", re.I)
 
 
@@ -327,4 +333,109 @@ def compute_nli_absorbing_graph_scores(
     scores = np.linalg.solve(system, initial)
     if not np.isfinite(scores).all():
         raise ValueError("nli-absorbing-graph solve produced nonfinite scores")
+    return scores
+
+
+def _as_directed_weights(weights, count=None):
+    matrix = np.asarray(weights, dtype=np.float64)
+    if (matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]
+            or (count is not None and matrix.shape != (count, count))
+            or not np.isfinite(matrix).all() or np.any(matrix < 0)
+            or np.any(np.diag(matrix) != 0)):
+        raise ValueError("weights must be a finite nonnegative graph with a zero diagonal")
+    return matrix
+
+
+def scale_directed_graph(weights, *, eps=SI_PA_UD_ACTIVE_DEGREE_EPS):
+    """Scale a directed nonnegative graph by the mean degree of its active rows."""
+    matrix = _as_directed_weights(weights)
+    if not math.isfinite(eps) or eps < 0:
+        raise ValueError("eps must be finite and nonnegative")
+    degree = matrix.sum(axis=1)
+    active = degree > 0
+    if not np.any(active):
+        return matrix.copy(), 1.0
+    mean_active_degree = float(degree[active].mean())
+    if mean_active_degree <= eps:
+        return matrix.copy(), 1.0
+    return matrix / mean_active_degree, mean_active_degree
+
+
+def compute_si_pa_ud_scores(
+    query_text,
+    viol_vecs,
+    bank,
+    docs,
+    weights,
+    nli_scorer,
+    *,
+    top_m=SI_PA_UD_TOP_M,
+    d_tail=SI_PA_UD_D_TAIL,
+    beta=SI_PA_UD_BETA,
+    alpha=SI_PA_UD_ALPHA,
+    active_degree_eps=SI_PA_UD_ACTIVE_DEGREE_EPS,
+):
+    """Solve scale-invariant prior smoothing with Top-M evidence-uphill DAG propagation."""
+    if not isinstance(query_text, str):
+        raise ValueError("query_text must be a string")
+    if not callable(nli_scorer):
+        raise ValueError("nli_scorer must be callable")
+    if type(top_m) is not int or top_m < 1:
+        raise ValueError("top_m must be a positive integer")
+    for name, value in (
+        ("d_tail", d_tail),
+        ("beta", beta),
+        ("alpha", alpha),
+        ("active_degree_eps", active_degree_eps),
+    ):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+
+    bank = _as_unit_matrix(bank, "bank", allow_empty=True)
+    probes = _as_unit_matrix(viol_vecs, "viol_vecs")
+    count, dimension = bank.shape
+    if count != len(docs):
+        raise ValueError("bank must contain one vector per document")
+    if probes.shape != (4, dimension):
+        raise ValueError("viol_vecs must contain exactly four unit vectors matching bank dimensions")
+    weights = _as_directed_weights(weights, count)
+    if count == 0:
+        return np.zeros((0,), dtype=np.float64)
+
+    # Step 1: single-side old-bank centering + nonnegative shift (no new-state score).
+    bank_mean = bank.mean(axis=0)
+    old_state_score = (bank - bank_mean) @ (probes.mean(axis=0) - bank_mean)
+    initial = old_state_score - old_state_score.min()
+
+    # Step 2: offline active-mean-degree global scaling.
+    scaled_weights, _ = scale_directed_graph(weights, eps=active_degree_eps)
+    degree = scaled_weights.sum(axis=1)
+    laplacian = np.diag(degree) - scaled_weights
+
+    # Step 3: stage-1 unpenalized prior smoothing and Top-M selection.
+    prior_scores = np.linalg.solve(np.eye(count) + alpha * laplacian, initial)
+    if not np.isfinite(prior_scores).all():
+        raise ValueError("si-pa-ud-graph stage-1 solve produced nonfinite scores")
+    selected = rank(prior_scores, docs)[:top_m]
+
+    # Step 4: local Top-M NLI contradiction scoring and degree-invariant posterior prior.
+    pairs = [(query_text, docs[idx].content) for idx in selected]
+    contradiction_probs = validate_contradiction_probs(nli_scorer(pairs), len(selected))
+    abandon = np.full(count, d_tail, dtype=np.float64)
+    for idx, prob in zip(selected, contradiction_probs):
+        abandon[idx] = 1.0 - prob
+    post_scores = prior_scores / (1.0 + beta * abandon)
+
+    # Step 5: stage-2 evidence-uphill DAG walk on selected x selected; tail stays frozen.
+    sel_idx = np.asarray(selected, dtype=np.intp)
+    sub_w = scaled_weights[np.ix_(sel_idx, sel_idx)]
+    sub_d = abandon[sel_idx]
+    uphill_w = np.maximum(0.0, sub_d[:, None] - sub_d[None, :]) * sub_w
+    np.fill_diagonal(uphill_w, 0.0)
+    uphill_lap = np.diag(uphill_w.sum(axis=1)) - uphill_w
+    stage2_scores = np.linalg.solve(np.eye(len(selected)) + alpha * uphill_lap, post_scores[sel_idx])
+    if not np.isfinite(stage2_scores).all():
+        raise ValueError("si-pa-ud-graph stage-2 solve produced nonfinite scores")
+    scores = post_scores.copy()
+    scores[sel_idx] = stage2_scores
     return scores

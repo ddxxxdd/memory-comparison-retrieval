@@ -15,11 +15,14 @@ from .baselines import BM25, rank, reciprocal_rank_fusion
 from .bipolar_graph import (ANCHORED_METHODS, ANCHORED_PROMPT_SHA256, GRAPH_METHODS,
                             NLI_ABSORBING_BETA, NLI_ABSORBING_D_TAIL, NLI_ABSORBING_GRAPH_METHOD,
                             NLI_ABSORBING_LAMBDA, NLI_ABSORBING_TOP_M,
+                            SI_PA_UD_ACTIVE_DEGREE_EPS, SI_PA_UD_ALPHA, SI_PA_UD_BETA,
+                            SI_PA_UD_D_TAIL, SI_PA_UD_METHOD, SI_PA_UD_TOP_M,
                             STATE_CONTRAST_BETA, STATE_CONTRAST_EDGE_SIGMA, STATE_CONTRAST_K,
                             STATE_CONTRAST_LAMBDA, STATE_CONTRAST_METHOD, audit_anchored_probes,
                             build_knn_transition, build_state_contrast_graph,
                             compute_bipolar_diffusion_scores, compute_nli_absorbing_graph_scores,
-                            compute_state_contrast_scores, extract_anchored_probes)
+                            compute_si_pa_ud_scores, compute_state_contrast_scores,
+                            extract_anchored_probes)
 from .config import Settings
 from .data import fingerprint, sha256_file, write_json, write_jsonl
 from .encoders import CPU_THREADS, MODEL_LOCK, FrozenEncoder, encode_groups
@@ -33,7 +36,7 @@ from .sparsecl import (INITIAL_RETRIEVAL_DEPTH, SPARSECL_SCORE_FORMULA, SPARSECL
 
 
 BASELINES = ("bm25", "dense", "hybrid", "sparsecl_arguana", "sparsecl_msmarco", "sparsecl_hotpotqa")
-MAIN_METHOD = NLI_ABSORBING_GRAPH_METHOD
+MAIN_METHOD = SI_PA_UD_METHOD
 LEGACY_METHOD = "ocsp_qr"
 ABLATION = "probes_only_no_ortho"
 
@@ -191,14 +194,16 @@ def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.
     legacy_methods = set(ANCHORED_METHODS).intersection(rows)
     use_state_contrast = STATE_CONTRAST_METHOD in rows
     use_nli_graph = NLI_ABSORBING_GRAPH_METHOD in rows
+    use_si_pa_ud = SI_PA_UD_METHOD in rows
+    needs_nli = use_nli_graph or use_si_pa_ud
     scorer = nli_scorer
-    if use_nli_graph and scorer is None:
+    if needs_nli and scorer is None:
         scorer = LocalNLIScorer()
     for memory_idx, query_idx in dataset.groups().values():
         docs = [dataset.memories[i] for i in memory_idx]
         bank = vectors["memories"][memory_idx]
         transition = build_knn_transition(bank, docs, k=k) if legacy_methods else None
-        state_graph = build_state_contrast_graph(bank, docs) if (use_state_contrast or use_nli_graph) else None
+        state_graph = build_state_contrast_graph(bank, docs) if (use_state_contrast or needs_nli) else None
         for i in query_idx:
             scores = {}
             query = dataset.queries[i]
@@ -211,6 +216,9 @@ def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.
                     vectors["queries"][i], vectors["anchored_violation_probes"][i], bank, state_graph)
             if use_nli_graph:
                 scores[NLI_ABSORBING_GRAPH_METHOD] = compute_nli_absorbing_graph_scores(
+                    query["content"], vectors["anchored_violation_probes"][i], bank, docs, state_graph, scorer)
+            if use_si_pa_ud:
+                scores[SI_PA_UD_METHOD] = compute_si_pa_ud_scores(
                     query["content"], vectors["anchored_violation_probes"][i], bank, docs, state_graph, scorer)
             for name in rows:
                 rows[name][query["query_id"]] = ranked_row(query, docs, name, scores[name])
@@ -274,9 +282,9 @@ def prepare_anchored_experiment(dataset, args, methods, output, *, nli_scorer=No
         old_rows, details = score_original_text(dataset, legacy_methods, vectors, probes, args.gamma)
         rows.update(old_rows)
         legacy_events = legacy_client.events
-    use_nli_graph = NLI_ABSORBING_GRAPH_METHOD in methods
+    use_nli = bool({NLI_ABSORBING_GRAPH_METHOD, SI_PA_UD_METHOD}.intersection(methods))
     active_scorer = None
-    if use_nli_graph:
+    if use_nli:
         active_scorer = nli_scorer or LocalNLIScorer(
             model=getattr(args, "nli_model", DEFAULT_NLI_MODEL),
             backend=getattr(args, "nli_backend", DEFAULT_NLI_BACKEND),
@@ -293,7 +301,7 @@ def prepare_anchored_experiment(dataset, args, methods, output, *, nli_scorer=No
                                    alpha=getattr(args, "graph_alpha", 0.2), beta=getattr(args, "graph_beta", 0.3),
                                    nli_scorer=active_scorer))
     info["timing_seconds"]["anchored_graph_and_scoring"] = time.perf_counter() - started
-    if use_nli_graph and hasattr(active_scorer, "identity"):
+    if use_nli and hasattr(active_scorer, "identity"):
         info["models"]["nli"] = active_scorer.identity()
     info["usage"] = usage_summary(client.events + legacy_events)
     return vectors, probes, info, rows, details
@@ -383,6 +391,28 @@ def run(dataset, args, output, methods, *, nli_scorer=None):
             "batch_size": getattr(args, "nli_batch_size", DEFAULT_NLI_BATCH_SIZE),
             "solver": "exact_dense_linear_solve_all_candidates",
         }
+    if SI_PA_UD_METHOD in methods:
+        cfg["si_pa_ud_graph"] = {
+            "initial_score": "single_side_centered_four_probe_arithmetic_mean_shifted_by_scene_minimum",
+            "new_state_score_used": False,
+            "graph_k": STATE_CONTRAST_K,
+            "edge_threshold": f"non_diagonal_cosine_mean_plus_{STATE_CONTRAST_EDGE_SIGMA:g}_population_std",
+            "edge_weight": "directed_positive_excess_no_symmetrization",
+            "row_normalized": False,
+            "global_active_degree_scaling": True,
+            "active_degree_eps": SI_PA_UD_ACTIVE_DEGREE_EPS,
+            "top_m": SI_PA_UD_TOP_M,
+            "d_tail": SI_PA_UD_D_TAIL,
+            "abandon_weight": "one_minus_nli_contradiction_prob_on_top_m_else_d_tail",
+            "beta": SI_PA_UD_BETA,
+            "alpha": SI_PA_UD_ALPHA,
+            "stage2_domain": "top_m_evidence_uphill_dag",
+            "tail_frozen_in_stage2": True,
+            "nli_model": getattr(args, "nli_model", DEFAULT_NLI_MODEL),
+            "nli_backend": getattr(args, "nli_backend", DEFAULT_NLI_BACKEND),
+            "batch_size": getattr(args, "nli_batch_size", DEFAULT_NLI_BATCH_SIZE),
+            "solver": "exact_dense_linear_solve_stage1_all_stage2_top_m",
+        }
     if set(methods) != {"bm25"} and args.embedding_backend == "bge":
         cfg["model_lock_sha256"] = sha256_file(Path(__file__).with_name("model_lock.json"))
     if any(name.startswith("sparsecl_") for name in methods):
@@ -437,11 +467,12 @@ def run(dataset, args, output, methods, *, nli_scorer=None):
                 table.append(f"| {name} | {' | '.join(hits)} | {metric['ndcg_at_10']:.4f} | {native_text} |")
         (output / "report.zh.md").write_text("\n".join(table) + "\n", encoding="utf-8")
         nli_meta = info["models"].get("nli") or {}
-        if NLI_ABSORBING_GRAPH_METHOD in methods and nli_meta:
-            cfg["nli_absorbing_graph"]["nli_actual_backend"] = nli_meta.get("actual_backend")
-            cfg["nli_absorbing_graph"]["nli_device"] = nli_meta.get("device")
-            cfg["nli_absorbing_graph"]["nli_gpu_name"] = nli_meta.get("gpu_name")
-            cfg["nli_absorbing_graph"]["nli_precision"] = nli_meta.get("precision")
+        for method_name in (NLI_ABSORBING_GRAPH_METHOD, SI_PA_UD_METHOD):
+            if method_name in methods and nli_meta:
+                cfg[method_name]["nli_actual_backend"] = nli_meta.get("actual_backend")
+                cfg[method_name]["nli_device"] = nli_meta.get("device")
+                cfg[method_name]["nli_gpu_name"] = nli_meta.get("gpu_name")
+                cfg[method_name]["nli_precision"] = nli_meta.get("precision")
         emb_meta = info["models"].get("embedding") or {}
         cfg["actual_device"] = emb_meta.get("device") or nli_meta.get("device")
         packages = {"numpy": np.__version__}
