@@ -15,14 +15,17 @@ from .baselines import BM25, rank, reciprocal_rank_fusion
 from .bipolar_graph import (ANCHORED_METHODS, ANCHORED_PROMPT_SHA256, GRAPH_METHODS,
                             NLI_ABSORBING_BETA, NLI_ABSORBING_D_TAIL, NLI_ABSORBING_GRAPH_METHOD,
                             NLI_ABSORBING_LAMBDA, NLI_ABSORBING_TOP_M,
+                            SI_PA_OUP_ACTIVE_DEGREE_EPS, SI_PA_OUP_ALPHA, SI_PA_OUP_BETA,
+                            SI_PA_OUP_CON_METHOD, SI_PA_OUP_D_TAIL, SI_PA_OUP_TOP_M,
+                            SI_PA_OUP_TRI_METHOD,
                             SI_PA_UD_ACTIVE_DEGREE_EPS, SI_PA_UD_ALPHA, SI_PA_UD_BETA,
                             SI_PA_UD_D_TAIL, SI_PA_UD_METHOD, SI_PA_UD_TOP_M,
                             STATE_CONTRAST_BETA, STATE_CONTRAST_EDGE_SIGMA, STATE_CONTRAST_K,
                             STATE_CONTRAST_LAMBDA, STATE_CONTRAST_METHOD, audit_anchored_probes,
                             build_knn_transition, build_state_contrast_graph,
                             compute_bipolar_diffusion_scores, compute_nli_absorbing_graph_scores,
-                            compute_si_pa_ud_scores, compute_state_contrast_scores,
-                            extract_anchored_probes)
+                            compute_si_pa_oup_scores, compute_si_pa_ud_scores,
+                            compute_state_contrast_scores, extract_anchored_probes)
 from .config import Settings
 from .data import fingerprint, sha256_file, write_json, write_jsonl
 from .encoders import CPU_THREADS, MODEL_LOCK, FrozenEncoder, encode_groups
@@ -36,7 +39,7 @@ from .sparsecl import (INITIAL_RETRIEVAL_DEPTH, SPARSECL_SCORE_FORMULA, SPARSECL
 
 
 BASELINES = ("bm25", "dense", "hybrid", "sparsecl_arguana", "sparsecl_msmarco", "sparsecl_hotpotqa")
-MAIN_METHOD = SI_PA_UD_METHOD
+MAIN_METHOD = SI_PA_OUP_TRI_METHOD
 LEGACY_METHOD = "ocsp_qr"
 ABLATION = "probes_only_no_ortho"
 
@@ -195,7 +198,9 @@ def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.
     use_state_contrast = STATE_CONTRAST_METHOD in rows
     use_nli_graph = NLI_ABSORBING_GRAPH_METHOD in rows
     use_si_pa_ud = SI_PA_UD_METHOD in rows
-    needs_nli = use_nli_graph or use_si_pa_ud
+    use_si_pa_oup_con = SI_PA_OUP_CON_METHOD in rows
+    use_si_pa_oup_tri = SI_PA_OUP_TRI_METHOD in rows
+    needs_nli = use_nli_graph or use_si_pa_ud or use_si_pa_oup_con or use_si_pa_oup_tri
     scorer = nli_scorer
     if needs_nli and scorer is None:
         scorer = LocalNLIScorer()
@@ -220,6 +225,14 @@ def score_anchored_text(dataset, methods, vectors, *, k=5, top_seeds=5, alpha=0.
             if use_si_pa_ud:
                 scores[SI_PA_UD_METHOD] = compute_si_pa_ud_scores(
                     query["content"], vectors["anchored_violation_probes"][i], bank, docs, state_graph, scorer)
+            if use_si_pa_oup_con:
+                scores[SI_PA_OUP_CON_METHOD] = compute_si_pa_oup_scores(
+                    query["content"], vectors["anchored_violation_probes"][i], bank, docs, state_graph, scorer,
+                    mode="con")["scores"]
+            if use_si_pa_oup_tri:
+                scores[SI_PA_OUP_TRI_METHOD] = compute_si_pa_oup_scores(
+                    query["content"], vectors["anchored_violation_probes"][i], bank, docs, state_graph, scorer,
+                    mode="tri")["scores"]
             for name in rows:
                 rows[name][query["query_id"]] = ranked_row(query, docs, name, scores[name])
     return rows
@@ -282,7 +295,12 @@ def prepare_anchored_experiment(dataset, args, methods, output, *, nli_scorer=No
         old_rows, details = score_original_text(dataset, legacy_methods, vectors, probes, args.gamma)
         rows.update(old_rows)
         legacy_events = legacy_client.events
-    use_nli = bool({NLI_ABSORBING_GRAPH_METHOD, SI_PA_UD_METHOD}.intersection(methods))
+    use_nli = bool({
+        NLI_ABSORBING_GRAPH_METHOD,
+        SI_PA_UD_METHOD,
+        SI_PA_OUP_CON_METHOD,
+        SI_PA_OUP_TRI_METHOD,
+    }.intersection(methods))
     active_scorer = None
     if use_nli:
         active_scorer = nli_scorer or LocalNLIScorer(
@@ -413,6 +431,35 @@ def run(dataset, args, output, methods, *, nli_scorer=None):
             "batch_size": getattr(args, "nli_batch_size", DEFAULT_NLI_BATCH_SIZE),
             "solver": "exact_dense_linear_solve_stage1_all_stage2_top_m",
         }
+    for oup_method, oup_mode, oup_weight_rule in (
+        (SI_PA_OUP_CON_METHOD, "con", "p_con_j_times_scaled_edge"),
+        (SI_PA_OUP_TRI_METHOD, "tri", "one_minus_p_ent_i_times_p_con_j_times_scaled_edge"),
+    ):
+        if oup_method in methods:
+            cfg[oup_method] = {
+                "initial_score": "single_side_centered_four_probe_arithmetic_mean_shifted_by_scene_minimum",
+                "new_state_score_used": False,
+                "graph_k": STATE_CONTRAST_K,
+                "edge_threshold": f"non_diagonal_cosine_mean_plus_{STATE_CONTRAST_EDGE_SIGMA:g}_population_std",
+                "edge_weight": "directed_positive_excess_no_symmetrization",
+                "row_normalized": False,
+                "global_active_degree_scaling": True,
+                "active_degree_eps": SI_PA_OUP_ACTIVE_DEGREE_EPS,
+                "top_m": SI_PA_OUP_TOP_M,
+                "d_tail": SI_PA_OUP_D_TAIL,
+                "abandon_weight": "one_minus_nli_contradiction_prob_on_top_m_else_d_tail",
+                "beta": SI_PA_OUP_BETA,
+                "alpha": SI_PA_OUP_ALPHA,
+                "stage2_operator": "nonlinear_obstacle_uphill_parw_bellman_fixed_point",
+                "stage2_mode": oup_mode,
+                "stage2_edge_weight": oup_weight_rule,
+                "stage2_domain": "top_m_only",
+                "tail_frozen_in_stage2": True,
+                "nli_model": getattr(args, "nli_model", DEFAULT_NLI_MODEL),
+                "nli_backend": getattr(args, "nli_backend", DEFAULT_NLI_BACKEND),
+                "batch_size": getattr(args, "nli_batch_size", DEFAULT_NLI_BATCH_SIZE),
+                "solver": "exact_dense_stage1_and_exact_greedy_o_m2_stage2",
+            }
     if set(methods) != {"bm25"} and args.embedding_backend == "bge":
         cfg["model_lock_sha256"] = sha256_file(Path(__file__).with_name("model_lock.json"))
     if any(name.startswith("sparsecl_") for name in methods):
@@ -467,7 +514,12 @@ def run(dataset, args, output, methods, *, nli_scorer=None):
                 table.append(f"| {name} | {' | '.join(hits)} | {metric['ndcg_at_10']:.4f} | {native_text} |")
         (output / "report.zh.md").write_text("\n".join(table) + "\n", encoding="utf-8")
         nli_meta = info["models"].get("nli") or {}
-        for method_name in (NLI_ABSORBING_GRAPH_METHOD, SI_PA_UD_METHOD):
+        for method_name in (
+            NLI_ABSORBING_GRAPH_METHOD,
+            SI_PA_UD_METHOD,
+            SI_PA_OUP_CON_METHOD,
+            SI_PA_OUP_TRI_METHOD,
+        ):
             if method_name in methods and nli_meta:
                 cfg[method_name]["nli_actual_backend"] = nli_meta.get("actual_backend")
                 cfg[method_name]["nli_device"] = nli_meta.get("device")

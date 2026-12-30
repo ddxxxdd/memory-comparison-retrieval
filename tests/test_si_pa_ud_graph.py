@@ -82,7 +82,7 @@ def exact_si_pa_ud_reference(
 
 
 def test_main_method_and_locked_constants_preserve_history():
-    assert experiment.MAIN_METHOD == SI_PA_UD_METHOD == "si_pa_ud_graph"
+    assert SI_PA_UD_METHOD == "si_pa_ud_graph"
     assert STATE_CONTRAST_METHOD == "state_contrast_graph"
     assert NLI_ABSORBING_GRAPH_METHOD == "nli_absorbing_graph"
     assert STATE_CONTRAST_METHOD in GRAPH_METHODS
@@ -464,7 +464,8 @@ def test_cli_default_runs_si_pa_ud_and_records_metadata_and_timing(tmp_path, mon
         lambda dataset, args, output, methods: real_run(dataset, args, output, methods, nli_scorer=LoadableStubScorer()),
     )
     with redirect_stdout(StringIO()):
-        output = run_cli(["--dataset", str(tmp_path), "--output", str(tmp_path / "run_default"), "--model-root", str(root)])
+        output = run_cli(["--dataset", str(tmp_path), "--output", str(tmp_path / "run_default"),
+                          "--model-root", str(root), "--arms", "si_pa_ud_graph"])
 
     assert call_order == ["load", "score"]
     cfg = json.loads((output / "run_config.json").read_text(encoding="utf-8"))

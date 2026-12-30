@@ -1,3 +1,5 @@
+> **已由新主方法取代**：本方法（`si_pa_ud_graph` / `SI-PA-UD`，线性证据上行 DAG 版）仅作历史对照保留；当前主方法请见 [SI-PA-OUP-Tri 方法说明（`si_pa_oup_tri_graph`）](si_pa_oup_graph_method.zh.md)。
+
 # 方法设计：SI-PA-UD——全局度标准化与证据上行有向图吸收检索
 
 **当前主方法定稿（`si_pa_ud_graph` / `SI-PA-UD`）：四维旧状态探针 → 旧库单侧中心化 → 活跃节点平均出度全局缩放与无惩罚先验平滑 → 局部 3 分类 NLI 观测（Top-30，仅用 `P_con`）→ 证据上行 DAG 后验吸收游走。**

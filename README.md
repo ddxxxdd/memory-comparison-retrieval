@@ -4,13 +4,17 @@
 
 ## 当前主方法与已核验结果
 
-**当前主方法（`si_pa_ud_graph` / `SI-PA-UD`）**：**四维旧状态探针 → 旧库单侧中心化 → 活跃节点平均出度全局缩放与无惩罚先验平滑 → 局部 3 分类 NLI 观测（Top-30，仅用 `P_con`）→ 证据上行 DAG 后验吸收游走**。相对旧版静态边耦合 `nli_absorbing_graph`，新方法消除跨库边权尺度差异、高置信真冲突回拉副作用及带边相容干扰减罚问题，零新增自由参数、不增加模型或 NLI 调用次数（锁定参数 $k=5,\ \sigma_{\text{edge}}=2.0,\ \alpha=1.0,\ M=30,\ d_{\text{tail}}=1.0,\ \beta=0.5$）。[研究问题](docs/research_problem_and_objectives.md) · [现行主方法设计与证明](docs/si_pa_ud_graph_method.zh.md) · [评测口径](docs/evaluation_protocol.zh.md)
+**当前主方法（`si_pa_oup_tri_graph` / `SI-PA-OUP-Tri`）**：将写时冲突检索的图评分从被动静态线性 PARW 升级为**尺度不变两阶段最优边门控受控吸收游走**。
 
-- **STALE V2 全量统一口径（400 场景 / 107,708 条记忆 / 2,218 条金标冲突）**：R@3 `42.02%`、R@5 `61.99%`、R@10 `86.02%`、NDCG@10 `0.8265`（对比 `SI_post_a1.0` `+0.0111, Holm p=6.26e-10`、+32 金标；对比旧版 `nli_absorbing_graph` `+0.0137, Holm p=6.13e-11`，`compat@3: 212 → 194`）。`Dev 30` 为 `89.60% / 0.8729`，`Holdout 370` 为 `85.72% / 0.8227`（注：`Holdout 370` 曾在此前仓库探索中被检视，非盲测集）。
-- **MS MARCO 100 零调参迁移（110,591 条可检索文档 / 300 条金标）**：R@3 `90.00%`、R@5 `93.33%`、R@10 `95.33%`、NDCG@10 `0.9395`（相对同域训练 `SparseCL (MS MARCO)` `R@3 +5.67 pp, p=0.0261`；图求解耗时从旧版 `15.74 ms` 降至 `3.25 ms`，提速 `4.8` 倍）。
-- **归档状态说明**：上述 `si_pa_ud_graph` 指标来自服务器只读核验运行（复用哈希校验冻结输入，`pytrec_eval` 误差 `< 1e-12`，全部 NLI 臂 `cliff = 0`），尚未归档为仓库 `runs/experiments/` 正式快照或独立 `reports/` 文件。
+- **标准前置基座（不作为核心数学创新宣称）**：四维旧状态正面探针（任务表征转换）→ 旧库单侧中心化（Hara 2015 / Suzuki 2013 全局去偏，弃用早期双中心化）→ Top-$k=5$、$\sigma_{\text{edge}}=2.0$ 有向超额相似图。
+- **核心机制创新（零新增自由参数、零新模型、零额外 NLI 前向计算）**：离线活跃节点平均出度全局缩放 $\hat E = E / \bar D_+$ → Stage 1 先验平滑 $(I+\alpha\hat L_{\text{dir}})f^{(0)}=u$（$\alpha=1.0$）与 Top-$M=30$ 局部 3 分类 NLI 观测（同一次 softmax 读取 `(P_ent, P_neu, P_con)`，$d_i=1-P_{\text{con},i}$，$d_{\text{tail}}=1.0$，$f_{\text{post},i}=f^{(0)}_i/(1+\beta d_i)$，$\beta=0.5$）→ Stage 2 显式冻结尾部，并在 $\mathcal{C}_M\times\mathcal{C}_M$ 上以精确 $O(M^2)$ 降序贪心算法求解非线性单调障碍方程（MDP Bellman 最优边门控不动点）$f_i - \alpha\sum_{j\in\mathcal{C}_M} w^{\text{Tri}}_{ij}\max(0,f_j-f_i)=f_{\text{post},i}$，其中 $w^{\text{Tri}}_{ij}=(1-P_{\text{ent},i})P_{\text{con},j}\hat E_{ij}$（另保留仅用 `P_con` 的消融 `si_pa_oup_con_graph`）。[研究问题](docs/research_problem_and_objectives.md) · [现行主方法设计与五定理证明](docs/si_pa_oup_graph_method.zh.md) · [评测口径](docs/evaluation_protocol.zh.md)
+
+- **STALE V2 全量统一口径（400 场景 / 107,708 条记忆 / 2,218 条金标冲突）**：R@3 `42.43%`、R@5 `62.17%`、R@10 `86.07%`、NDCG@10 `0.8279`（`compat@3 = 187, cliff = 0`；对比 `SI_post_a1.0` `+0.0125, Holm p=7.26e-12`；对比旧版 `nli_absorbing_graph` `+0.0151, Holm p=1.71e-10`；对比 `SI-PA-UD` 双侧 Wilcoxon `Holm p=0.00092`, `54W/324T/22L`，均值 Bootstrap 95% CI `[-0.0002, +0.0031]`）。`Dev 30` 为 `89.02% / 0.8709`，`Holdout 370` 为 `85.82% / 0.8244`（注：`Holdout 370` 曾在此前仓库探索中被检视，非盲测集）。[STALE V2 评测报告](reports/stale_v2_400scene_si_pa_oup_eval.md)
+- **MS MARCO 100 零调参迁移（全库 110,592 文档 / 单查询 110,591 条可检索 / 300 条金标）**：`si_pa_oup_tri_graph` 为 R@3 `90.00%`、R@5 `93.00%`、R@10 `95.33%`、NDCG@10 `0.9396`（`s_par@3 = 2, s_par@10 = 173, cliff = 0, tail@10 = 0`；`si_pa_oup_con_graph` 为 `90.00% / 93.33% / 95.33% / 0.9398`, `s_par@3 = 2, s_par@10 = 190`；详见报告中的单条 `R@5` 差异核查与统计显著性边界披露）。[MS MARCO 100 评测报告](reports/msmarco_100_si_pa_oup_eval.md)
 
 ## 历史版本实验记录
+
+- **前一版线性上行 DAG（`si_pa_ud_graph`）**：STALE V2 全量 400 场景（107,708 条记忆 / 2,218 条金标冲突）R@3 `42.02%`、R@5 `61.99%`、R@10 `86.02%`、NDCG@10 `0.8265`（`compat@3 = 194`）；MS MARCO 100（110,591 条可检索 / 300 金标）`90.00% / 93.33% / 95.33% / 0.9395`（`s_par@3 = 3`）。[方法归档](docs/si_pa_ud_graph_method.zh.md)
 
 - **旧版静态边耦合 NLI 吸收图（`nli_absorbing_graph`）**：STALE V2 全量 400 场景（107,708 条记忆 / 2,218 条金标冲突）R@3 `41.34%`、R@5 `61.05%`、R@10 `84.90%`、NDCG@10 `0.8128`；MS MARCO 100（110,591 文档 / 300 金标）`86.00% / 90.67% / 95.67% / 0.9219`。[方法归档](docs/nli_absorbing_graph_method.zh.md) · [STALE 历史报告](reports/stale_v2_400scene_nli_absorbing_eval.md) · [MS MARCO 历史报告](reports/msmarco_100_nli_absorbing_eval.md)
 - **历史双塔对照版（`state_contrast_graph`）**：STALE V2 全量 400 场景（2,218 金标）R@3 `34.08%`、R@5 `52.71%`、R@10 `82.96%`、NDCG@10 `0.7457`。[方法归档](docs/state_contrast_mean_probes_method.zh.md) · [400 场景评测](reports/stale_v2_400scene_state_contrast_eval_directed.md) · [模块消融](reports/stale_v2_400scene_state_contrast_ablation_directed.md) · [Dev 30 轮数对照](reports/stale_v2_dev30_mean_state_propagation_directed.md)
@@ -21,7 +25,8 @@
 
 | 用途 | 文件 |
 |---|---|
-| 现行主方法设计、证明、算例与已核验结果（`si_pa_ud_graph`） | [SI-PA-UD 方法说明](docs/si_pa_ud_graph_method.zh.md) |
+| 现行主方法设计、五定理证明、算例与已核验结果（`si_pa_oup_tri_graph`） | [SI-PA-OUP 方法说明](docs/si_pa_oup_graph_method.zh.md) · [STALE V2 报告](reports/stale_v2_400scene_si_pa_oup_eval.md) · [MS MARCO 100 报告](reports/msmarco_100_si_pa_oup_eval.md) |
+| 前一版线性上行 DAG 归档（`si_pa_ud_graph`） | [SI-PA-UD 方法归档](docs/si_pa_ud_graph_method.zh.md) |
 | 研究问题、目标与任务边界 | [研究问题](docs/research_problem_and_objectives.md) |
 | 评测指标口径与版本边界 | [评测口径](docs/evaluation_protocol.zh.md) |
 | 历史静态边耦合 NLI 吸收图（`nli_absorbing_graph`） | [方法归档](docs/nli_absorbing_graph_method.zh.md) · [STALE 历史报告](reports/stale_v2_400scene_nli_absorbing_eval.md) · [MS MARCO 历史报告](reports/msmarco_100_nli_absorbing_eval.md) |
@@ -47,11 +52,11 @@
 
 ## 实现入口与单场景复现
 
-现行主方法 `si_pa_ud_graph` 的核心实现位于 [bipolar_graph.py](memory_retrieval/bipolar_graph.py)（`ANCHORED_FOUR_DIM_PROMPT`、`build_state_contrast_graph`、`scale_directed_graph`、`compute_si_pa_ud_scores`）与 [nli.py](memory_retrieval/nli.py)（`LocalNLIScorer`）；[experiment.py](memory_retrieval/experiment.py) 将 `MAIN_METHOD` 设为 `si_pa_ud_graph`，CLI 默认运行主方法。历史版本 `nli_absorbing_graph` 与 `state_contrast_graph` 仍可通过 `--arms` 显式调用。
+现行主方法 `si_pa_oup_tri_graph` 的核心实现位于 [bipolar_graph.py](memory_retrieval/bipolar_graph.py)（`ANCHORED_FOUR_DIM_PROMPT`、`build_state_contrast_graph`、`scale_directed_graph`、`solve_obstacle_uphill_parw`、`compute_si_pa_oup_scores`）与 [nli.py](memory_retrieval/nli.py)（`resolve_tri_label_indices`、`LocalNLIScorer.score_tri_probs`）；[experiment.py](memory_retrieval/experiment.py) 将 `MAIN_METHOD` 设为 `si_pa_oup_tri_graph`，CLI 默认运行主方法。消融变体 `si_pa_oup_con_graph` 与历史版本 `si_pa_ud_graph`、`nli_absorbing_graph`、`state_contrast_graph` 仍可通过 `--arms` 显式调用。
 
 历史三步法的精确冻结评测位于 [run_stale_v2_frozen_bank_centrality_eval.py](scripts/run_stale_v2_frozen_bank_centrality_eval.py)，稀疏实现为 [SparseGraph.retrieve](memory_retrieval/sparse_ann.py)（需显式设置 `calibrate_centrality=True`）。[稀疏/ANN 配对核验入口](scripts/run_sparse_ann_bank_centrality.py)
 
-下面的命令会新建**历史两步法与基线**单场景实验；若要运行当前主方法单场景实验，去掉 `--arms` 或显式包含 `si_pa_ud_graph`。通用冲突四改写及其加图对照共用生成和独立入口。[通用四改写脚本](scripts/run_stale_v2_generic_conflict_comparison.py)
+下面的命令会新建**历史两步法与基线**单场景实验；若要运行当前主方法单场景实验，去掉 `--arms` 或显式包含 `si_pa_oup_tri_graph`。通用冲突四改写及其加图对照共用生成和独立入口。[通用四改写脚本](scripts/run_stale_v2_generic_conflict_comparison.py)
 
 ```bash
 scene='data/stale_scenarios_v2/augmented/scenarios/T1/7c0ae4e7-6b5a-42a2-891b-0ccf553bfe7f'

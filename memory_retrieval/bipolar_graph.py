@@ -15,7 +15,7 @@ from .api import APIError, usage_summary
 from .baselines import rank
 from .config import endpoint
 from .data import canonical_json
-from .nli import validate_contradiction_probs
+from .nli import validate_contradiction_probs, validate_tri_probs
 
 
 ANCHORED_FOUR_DIM_PROMPT = '''Treat query as an established new fact. Generate four older-memory statements that directly contradict query or are directly invalidated when query is true.
@@ -35,7 +35,16 @@ ANCHORED_METHODS = ("anchored_bipolar_diffusion", "anchored_probes_only", "ancho
 STATE_CONTRAST_METHOD = "state_contrast_graph"
 NLI_ABSORBING_GRAPH_METHOD = "nli_absorbing_graph"
 SI_PA_UD_METHOD = "si_pa_ud_graph"
-GRAPH_METHODS = (*ANCHORED_METHODS, STATE_CONTRAST_METHOD, NLI_ABSORBING_GRAPH_METHOD, SI_PA_UD_METHOD)
+SI_PA_OUP_CON_METHOD = "si_pa_oup_con_graph"
+SI_PA_OUP_TRI_METHOD = "si_pa_oup_tri_graph"
+GRAPH_METHODS = (
+    *ANCHORED_METHODS,
+    STATE_CONTRAST_METHOD,
+    NLI_ABSORBING_GRAPH_METHOD,
+    SI_PA_UD_METHOD,
+    SI_PA_OUP_CON_METHOD,
+    SI_PA_OUP_TRI_METHOD,
+)
 STATE_CONTRAST_K = 5
 STATE_CONTRAST_EDGE_SIGMA = 2.0
 STATE_CONTRAST_BETA = 2.0
@@ -49,6 +58,11 @@ SI_PA_UD_D_TAIL = 1.0
 SI_PA_UD_BETA = 0.5
 SI_PA_UD_ALPHA = 1.0
 SI_PA_UD_ACTIVE_DEGREE_EPS = 1e-6
+SI_PA_OUP_TOP_M = 30
+SI_PA_OUP_D_TAIL = 1.0
+SI_PA_OUP_BETA = 0.5
+SI_PA_OUP_ALPHA = 1.0
+SI_PA_OUP_ACTIVE_DEGREE_EPS = 1e-6
 NEGATION = re.compile(r"\b(?:not|never|no|none|neither|nor|nothing|nobody|nowhere|cannot|without)\b|n['’]t\b", re.I)
 
 
@@ -439,3 +453,188 @@ def compute_si_pa_ud_scores(
     scores = post_scores.copy()
     scores[sel_idx] = stage2_scores
     return scores
+
+
+def solve_obstacle_uphill_parw(post_scores, weights, alpha=SI_PA_OUP_ALPHA):
+    """Exact O(M^2) descending greedy solver for the nonlinear obstacle-PARW equation.
+
+    Solves:
+        f_i - alpha * sum_j weights[i, j] * max(0, f_j - f_i) = post_scores[i]
+    for nonnegative zero-diagonal weights and alpha >= 0.
+    """
+    b = np.asarray(post_scores, dtype=np.float64)
+    if b.ndim != 1 or not np.isfinite(b).all():
+        raise ValueError("post_scores must be a finite one-dimensional vector")
+    if not math.isfinite(alpha) or alpha < 0:
+        raise ValueError("alpha must be finite and nonnegative")
+    m = len(b)
+    w = _as_directed_weights(weights, m)
+    if m == 0:
+        return np.zeros((0,), dtype=np.float64)
+    if alpha == 0.0 or not np.any(w):
+        return b.copy()
+
+    f = np.zeros(m, dtype=np.float64)
+    used = np.zeros(m, dtype=bool)
+    num = b.copy()
+    den = np.ones(m, dtype=np.float64)
+    for _ in range(m):
+        est = np.where(used, -np.inf, num / den)
+        idx = int(np.argmax(est))
+        val = float(est[idx])
+        f[idx] = val
+        used[idx] = True
+        aw = alpha * w[:, idx]
+        num += aw * val
+        den += aw
+    if not np.isfinite(f).all():
+        raise ValueError("solve_obstacle_uphill_parw produced nonfinite scores")
+    return f
+
+
+def _oup_max_residual(scores, post_scores, weights, alpha):
+    if len(scores) == 0:
+        return 0.0
+    diff = np.maximum(0.0, scores[None, :] - scores[:, None])
+    lhs = scores - alpha * np.sum(weights * diff, axis=1)
+    return float(np.max(np.abs(lhs - post_scores)))
+
+
+def _score_tri_for_oup(nli_scorer, pairs, mode):
+    expected = len(pairs)
+    if expected == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return empty, empty, empty
+    if hasattr(nli_scorer, "score_tri_probs"):
+        tri = validate_tri_probs(nli_scorer.score_tri_probs(pairs), expected)
+        arr = np.asarray(tri, dtype=np.float64)
+        return arr[:, 0], arr[:, 1], arr[:, 2]
+    if not callable(nli_scorer):
+        raise ValueError("nli_scorer must provide score_tri_probs or be callable")
+    raw = nli_scorer(pairs)
+    arr_raw = np.asarray(raw, dtype=np.float64)
+    if arr_raw.ndim == 2 and arr_raw.shape == (expected, 3):
+        tri = validate_tri_probs(arr_raw, expected)
+        arr = np.asarray(tri, dtype=np.float64)
+        return arr[:, 0], arr[:, 1], arr[:, 2]
+    if mode == "con":
+        p_con = validate_contradiction_probs(arr_raw, expected)
+        p_ent = np.zeros(expected, dtype=np.float64)
+        p_neu = 1.0 - p_con
+        return p_ent, p_neu, p_con
+    raise ValueError(
+        "SI-PA-OUP mode='tri' requires nli_scorer with score_tri_probs(pairs) "
+        "or callable returning (N, 3) (P_ent, P_neu, P_con) probabilities"
+    )
+
+
+def compute_si_pa_oup_scores(
+    query_text,
+    viol_vecs,
+    bank,
+    docs,
+    weights,
+    nli_scorer,
+    *,
+    mode="tri",
+    top_m=SI_PA_OUP_TOP_M,
+    d_tail=SI_PA_OUP_D_TAIL,
+    beta=SI_PA_OUP_BETA,
+    alpha=SI_PA_OUP_ALPHA,
+    active_degree_eps=SI_PA_OUP_ACTIVE_DEGREE_EPS,
+):
+    """Solve scale-invariant prior smoothing with nonlinear optimal edge-gated uphill PARW.
+
+    Modes:
+      - "tri" (default, SI-PA-OUP-Tri): w_ij = (1 - P_ent_i) * P_con_j * E_hat_ij
+      - "con" (ablation, SI-PA-OUP-Con): w_ij = P_con_j * E_hat_ij
+    """
+    if mode not in ("tri", "con"):
+        raise ValueError(f"Unsupported SI-PA-OUP mode {mode!r}; expected 'tri' or 'con'")
+    if not isinstance(query_text, str):
+        raise ValueError("query_text must be a string")
+    if not callable(nli_scorer) and not hasattr(nli_scorer, "score_tri_probs"):
+        raise ValueError("nli_scorer must be callable or provide score_tri_probs")
+    if type(top_m) is not int or top_m < 1:
+        raise ValueError("top_m must be a positive integer")
+    for name, value in (
+        ("d_tail", d_tail),
+        ("beta", beta),
+        ("alpha", alpha),
+        ("active_degree_eps", active_degree_eps),
+    ):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+
+    bank = _as_unit_matrix(bank, "bank", allow_empty=True)
+    probes = _as_unit_matrix(viol_vecs, "viol_vecs")
+    count, dimension = bank.shape
+    if count != len(docs):
+        raise ValueError("bank must contain one vector per document")
+    if probes.shape != (4, dimension):
+        raise ValueError("viol_vecs must contain exactly four unit vectors matching bank dimensions")
+    weights = _as_directed_weights(weights, count)
+    if count == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "scores": empty,
+            "prior_scores": empty,
+            "post_scores": empty,
+            "selected_indices": np.zeros((0,), dtype=np.intp),
+            "p_con": empty,
+            "p_ent": empty,
+            "p_neu": empty,
+            "penalties": empty,
+            "scale_factor": 1.0,
+            "uphill_weights": np.zeros((0, 0), dtype=np.float64),
+            "max_residual": 0.0,
+        }
+
+    # Step 1: single-side old-bank centering + nonnegative shift (standard preprocessing).
+    bank_mean = bank.mean(axis=0)
+    old_state_score = (bank - bank_mean) @ (probes.mean(axis=0) - bank_mean)
+    initial = old_state_score - old_state_score.min()
+
+    # Step 2: offline active-mean-degree global scaling.
+    scaled_weights, mean_active_degree = scale_directed_graph(weights, eps=active_degree_eps)
+    degree = scaled_weights.sum(axis=1)
+    laplacian = np.diag(degree) - scaled_weights
+
+    # Step 3: stage-1 unpenalized prior smoothing and Top-M selection.
+    prior_scores = np.linalg.solve(np.eye(count) + alpha * laplacian, initial)
+    if not np.isfinite(prior_scores).all():
+        raise ValueError("si-pa-oup-graph stage-1 solve produced nonfinite scores")
+    selected = rank(prior_scores, docs)[:top_m]
+    sel_idx = np.asarray(selected, dtype=np.intp)
+
+    # Step 4: local Top-M tri-class NLI observation from one softmax forward pass.
+    pairs = [(query_text, docs[idx].content) for idx in selected]
+    p_ent, p_neu, p_con = _score_tri_for_oup(nli_scorer, pairs, mode)
+    abandon = np.full(count, d_tail, dtype=np.float64)
+    abandon[sel_idx] = 1.0 - p_con
+    post_scores = prior_scores / (1.0 + beta * abandon)
+
+    # Step 5: stage-2 nonlinear optimal edge-gated uphill PARW on C_M x C_M; tail stays frozen.
+    sub_w = scaled_weights[np.ix_(sel_idx, sel_idx)]
+    if mode == "tri":
+        uphill_weights = (1.0 - p_ent)[:, None] * p_con[None, :] * sub_w
+    else:
+        uphill_weights = p_con[None, :] * sub_w
+    np.fill_diagonal(uphill_weights, 0.0)
+    stage2_scores = solve_obstacle_uphill_parw(post_scores[sel_idx], uphill_weights, alpha=alpha)
+    max_residual = _oup_max_residual(stage2_scores, post_scores[sel_idx], uphill_weights, alpha)
+    scores = post_scores.copy()
+    scores[sel_idx] = stage2_scores
+    return {
+        "scores": scores,
+        "prior_scores": prior_scores,
+        "post_scores": post_scores,
+        "selected_indices": sel_idx,
+        "p_con": p_con,
+        "p_ent": p_ent,
+        "p_neu": p_neu,
+        "penalties": abandon,
+        "scale_factor": mean_active_degree,
+        "uphill_weights": uphill_weights,
+        "max_residual": max_residual,
+    }
